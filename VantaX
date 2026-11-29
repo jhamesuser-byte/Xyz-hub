@@ -40,7 +40,7 @@ local S = {
     fly = false, flySpeed = 60, infjump = false, noclip = false,
     antiFling = true, antiVoid = true,
     -- fling
-    loopMurd = false, loopSher = false, flingPick = "",
+    loopMurd = false, loopSher = false, flingPick = "", flingMode = "Classic", flingTime = 5,
     -- misc
     antiafk = true, quickButton = false, menuScale = 100,
 }
@@ -1458,13 +1458,15 @@ end
 -- The character sits on the target and spins at a huge speed, so the physics contact throws him away.
 -- It only works if players collide with each other in MM2 (NOT VERIFIED against the real game).
 -- Each fling keeps going until the target is thrown away (or you press Stop Fling), and gives up after
--- FLING_TIMEOUT seconds if it could not throw him (Fling All then moves on to the next player).
+-- the Fling Timeout if it could not throw him (Fling All then moves on to the next player).
 -- Fling mode: a fling pauses Anti Fling while it runs (it would switch the players' collision off and the
 -- fling needs it). It comes back as soon as the fling ends (or you press Stop Fling), unless a Loop Fling
 -- toggle is on.
 -- Noclip is also paused while a fling runs, then you are put back where you were.
 -- ------------------------------------------------------------
-local FLING_TIMEOUT = 5   -- seconds: a fling that has not thrown the target by then gives up
+-- Fling Timeout (menu, default 5 s): a fling that has not thrown the target by then gives up
+-- Fling Mode (menu): Classic = the plain method; Strong = also heavy body, PlatformStand, BodyVelocity and a
+-- velocity re-applied before every physics step (stronger on paper, NOT VERIFIED against the real game)
 
 local function setFlingMode(on)
     if on and not FLING.active and S.antiFling then notify("Anti Fling paused while flinging") end
@@ -1508,6 +1510,8 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
         return false
     end
     local thead = plr.Character and plr.Character:FindFirstChild("Head")
+    local strong = S.flingMode == "Strong"
+    local timeout = tonumber(S.flingTime) or 5
 
     FLING.busy = true
     setFlingMode(true)
@@ -1520,13 +1524,14 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     local savedProps = {}   -- part -> its original CustomPhysicalProperties
     pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)   -- do not get deleted when thrown down
     pcall(function()
-        for _, d in ipairs(char:GetDescendants()) do
+        local heavy = strong and char:GetDescendants() or { root }   -- Strong: the whole body is heavy
+        for _, d in ipairs(heavy) do
             if d:IsA("BasePart") then
                 savedProps[d] = d.CustomPhysicalProperties
                 d.CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)   -- heavy body = harder hit
             end
         end
-        hum.PlatformStand = true   -- the Humanoid controller must not fight the spin
+        if strong then hum.PlatformStand = true end   -- the Humanoid controller must not fight the spin
         if cam then cam.CameraSubject = thum end   -- the camera follows him instead of spinning with you
     end)
 
@@ -1540,22 +1545,22 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     bvel.Velocity = Vector3.new(9e8, 9e8, 9e8)
     bvel.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
     pcall(function() thrust.Parent = root end)
-    pcall(function() bvel.Parent = root end)
+    if strong then pcall(function() bvel.Parent = root end) end
 
     -- re-apply the velocity right before every physics step (Heartbeat alone is too late: the physics step
     -- that decides the contact runs before it, with whatever velocity the Humanoid left on the part)
     local spinning = true
-    local stepConn = RunService.Stepped:Connect(function()
+    local stepConn = strong and RunService.Stepped:Connect(function()
         if spinning and root.Parent then
             root.AssemblyLinearVelocity = Vector3.new(9e7, 9e8, 9e7)
             root.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8)
         end
-    end)
+    end) or nil
 
     local flung, reason = false, nil
     local t0 = os.clock()
     pcall(function()
-        local limit = FLING_TIMEOUT
+        local limit = timeout
         local angle = 0
         local lastPos = troot.Position
 
@@ -1616,13 +1621,13 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
         end
     end)
 
-    if not flung and not reason and alive and not FLING.stop and os.clock() - t0 >= FLING_TIMEOUT then
-        reason = "Could not fling " .. plr.DisplayName .. " (gave up after " .. FLING_TIMEOUT .. "s)"
+    if not flung and not reason and alive and not FLING.stop and os.clock() - t0 >= timeout then
+        reason = "Could not fling " .. plr.DisplayName .. " (gave up after " .. timeout .. "s)"
     end
 
     -- stop the spin first, then take the thrust off and go back to where the fling was started
     spinning = false
-    pcall(function() stepConn:Disconnect() end)
+    if stepConn then pcall(function() stepConn:Disconnect() end) end
     pcall(function() thrust:Destroy() end)
     pcall(function() bvel:Destroy() end)
     pcall(function()
@@ -2031,6 +2036,10 @@ local UI = {
                 FLING.stop = true
                 setFlingMode(S.loopMurd or S.loopSher)   -- fling mode ends here (unless a loop is still on)
             end },
+        } },
+        { name = "Fling Settings", items = {
+            { "drop", "Fling Mode", "flingMode", { "Classic", "Strong" } },
+            { "slider", "Fling Timeout (s)", "flingTime", 3, 30, 1 },
         } },
         { name = "Fling Player", items = {
             { "players", "Select Player", pickPlayer },
