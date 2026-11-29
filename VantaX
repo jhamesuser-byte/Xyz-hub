@@ -1459,8 +1459,9 @@ end
 -- It only works if players collide with each other in MM2 (NOT VERIFIED against the real game).
 -- Each fling keeps going until the target is thrown away (or you press Stop Fling), and gives up after
 -- FLING_TIMEOUT seconds if it could not throw him (Fling All then moves on to the next player).
--- Fling mode: the first fling you start pauses Anti Fling (it would switch the players' collision off and
--- the fling needs it). It stays paused until you press Stop Fling and no Loop Fling toggle is on.
+-- Fling mode: a fling pauses Anti Fling while it runs (it would switch the players' collision off and the
+-- fling needs it). It comes back as soon as the fling ends (or you press Stop Fling), unless a Loop Fling
+-- toggle is on.
 -- Noclip is also paused while a fling runs, then you are put back where you were.
 -- ------------------------------------------------------------
 local FLING_TIMEOUT = 5   -- seconds: a fling that has not thrown the target by then gives up
@@ -1648,7 +1649,10 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
         hum.PlatformStand = oldPlatform
         if cam then cam.CameraSubject = oldSubject or hum end
     end)
-    if not inBatch then FLING.busy = false end
+    if not inBatch then
+        FLING.busy = false
+        if not (S.loopMurd or S.loopSher) then setFlingMode(false) end   -- Anti Fling comes back
+    end
     if reason and not quiet then notify(reason) end
     return flung, reason
 end
@@ -1709,6 +1713,7 @@ local function flingAll()
             end
         end)
         FLING.busy = false
+        if not (S.loopMurd or S.loopSher) then setFlingMode(false) end   -- Anti Fling comes back
         notify("Fling All successful: " .. count .. " flung", "success")
     end)
 end
@@ -3249,15 +3254,42 @@ track(RunService.Stepped:Connect(function()
     end
 end))
 
--- Anti Void: remember the last normal position and snap back to it
+-- Anti Void: remember the last normal position and snap back to it.
+-- Anti Fling (second layer): a speed that normal movement never reaches means somebody is throwing us: stop the
+-- spin and go back to where we were 0.4 s earlier.
 local safeCF
+local safeHist = {}   -- recent normal positions: { t = time, cf = CFrame }
 track(RunService.Heartbeat:Connect(function()
-    local _, hum, root = myParts()
+    local char, hum, root = myParts()
     if not hum or not root or hum.Health <= 0 then
         safeCF = nil
+        safeHist = {}
         return
     end
     if FLING.busy then return end   -- our own fling: do not snap back
+
+    if S.antiFling and not FLING.active then
+        local v = root.AssemblyLinearVelocity.Magnitude
+        local w = root.AssemblyAngularVelocity.Magnitude
+        if v > 300 or w > 100 then
+            local now = os.clock()
+            local back
+            for i = #safeHist, 1, -1 do
+                if now - safeHist[i].t >= 0.4 then back = safeHist[i].cf break end
+            end
+            back = back or (safeHist[1] and safeHist[1].cf) or safeCF
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    d.AssemblyLinearVelocity = Vector3.zero
+                    d.AssemblyAngularVelocity = Vector3.zero
+                end
+            end
+            if back then char:PivotTo(back) end
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+            return
+        end
+    end
+
     local voided = S.antiVoid and root.Position.Y < workspace.FallenPartsDestroyHeight + CFG.voidMargin
     if voided then
         if safeCF then
@@ -3267,6 +3299,9 @@ track(RunService.Heartbeat:Connect(function()
         end
     else
         safeCF = root.CFrame
+        local now = os.clock()
+        safeHist[#safeHist + 1] = { t = now, cf = safeCF }
+        while #safeHist > 1 and now - safeHist[1].t > 2 do table.remove(safeHist, 1) end
     end
 end))
 
