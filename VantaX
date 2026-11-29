@@ -40,7 +40,7 @@ local S = {
     fly = false, flySpeed = 60, infjump = false, noclip = false,
     antiFling = true, antiVoid = true,
     -- fling
-    loopMurd = false, loopSher = false, flingPick = "", flingMode = "Classic", flingTime = 5,
+    loopMurd = false, loopSher = false, flingPick = "", flingTime = 5,
     -- misc
     antiafk = true, quickButton = false, menuScale = 100,
 }
@@ -1465,8 +1465,8 @@ end
 -- Noclip is also paused while a fling runs, then you are put back where you were.
 -- ------------------------------------------------------------
 -- Fling Timeout (menu, default 5 s): a fling that has not thrown the target by then gives up
--- Fling Mode (menu): Classic = the plain method; Strong = also heavy body, PlatformStand, BodyVelocity and a
--- velocity re-applied before every physics step (stronger on paper, NOT VERIFIED against the real game)
+-- Method (always the strongest): heavy body, PlatformStand, BodyVelocity and a velocity re-applied before every
+-- physics step (NOT VERIFIED against the real game)
 
 local function setFlingMode(on)
     FLING.active = on
@@ -1509,7 +1509,7 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
         return false
     end
     local thead = plr.Character and plr.Character:FindFirstChild("Head")
-    local strong = S.flingMode == "Strong"
+    local strong = true   -- always the strongest method (no Fling Mode option any more)
     local timeout = tonumber(S.flingTime) or 5
 
     FLING.busy = true
@@ -2038,7 +2038,6 @@ local UI = {
             end },
         } },
         { name = "Fling Settings", items = {
-            { "drop", "Fling Mode", "flingMode", { "Classic", "Strong" } },
             { "slider", "Fling Timeout (s)", "flingTime", 3, 30, 1 },
         } },
         { name = "Fling Player", items = {
