@@ -40,7 +40,7 @@ local S = {
     fly = false, flySpeed = 60, infjump = false, noclip = false,
     antiFling = true, antiVoid = true,
     -- fling
-    loopMurd = false, loopSher = false, flingPick = "",
+    loopMurd = false, loopSher = false, flingPick = "", loopKill = false,
     -- misc
     antiafk = true, quickButton = false, menuScale = 100,
 }
@@ -1802,6 +1802,142 @@ local function flingSelected()
 end
 
 -- ------------------------------------------------------------
+-- Kill All (Murderer)
+-- Walks up behind every living player (Sheriff first, then nearest first), stabs with the knife until he is
+-- dead or KILL_PER_PLAYER seconds pass, then puts you back where you started.
+-- It uses the same knife:Activate() as Kill Aura (NOT VERIFIED against the real game).
+-- ------------------------------------------------------------
+local KILL = { busy = false, stop = false }
+local KILL_PER_PLAYER = 4
+
+local function killBlocked()
+    if KILL.busy then return "Kill All is already running" end
+    if FLING.busy then return "Wait for the fling to end" end
+    if S.coins then return "Turn Auto Farm Coins off first" end
+    if roleOf(lp) ~= "Murderer" then return "You are not the Murderer" end
+    local _, hum, root = myParts()
+    if not (hum and root) or hum.Health <= 0 then return "You are dead" end
+    return nil
+end
+
+local function isDead(plr)
+    local c = plr.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    return h ~= nil and h.Health <= 0
+end
+
+-- roleName = nil: everybody; "Sheriff": only the Sheriff
+local function killTargets(roleName)
+    local _, _, myRoot = myParts()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            local _, r = liveParts(plr)
+            if r and (not roleName or roleOf(plr) == roleName) then
+                list[#list + 1] = {
+                    plr = plr,
+                    sheriff = roleOf(plr) == "Sheriff",
+                    d = myRoot and (r.Position - myRoot.Position).Magnitude or 0,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.sheriff ~= b.sheriff then return a.sheriff end
+        return a.d < b.d
+    end)
+    return list
+end
+
+-- one stab: the knife's own stab remote (if it has one), a touch between the blade and the target's body,
+-- and the normal tool activation. Each layer is optional: whatever the game accepts will register.
+local function findStabRemote(knife)
+    for _, d in ipairs(knife:GetDescendants()) do
+        if d:IsA("RemoteEvent") then
+            local n = d.Name:lower()
+            if n:find("stab") or n:find("slash") or n:find("swing") then return d end
+        end
+    end
+    return nil
+end
+
+local function stab(knife, tchar)
+    local remote = findStabRemote(knife)
+    if remote then pcall(function() remote:FireServer("Slash") end) end
+    local handle = knife:FindFirstChild("Handle")
+    if touch and handle and handle:IsA("BasePart") then
+        for _, n in ipairs({ "HumanoidRootPart", "Head", "UpperTorso", "Torso" }) do
+            local part = tchar:FindFirstChild(n)
+            if part and part:IsA("BasePart") then
+                pcall(touch, part, handle, 0)
+                pcall(touch, part, handle, 1)
+            end
+        end
+    end
+    pcall(function() knife:Activate() end)
+end
+
+local function killRun(roleName, quiet)
+    local why = killBlocked()
+    if why then
+        if not quiet then notify(why) end
+        return
+    end
+    local list = killTargets(roleName)
+    if #list == 0 then
+        if not quiet then notify(roleName and (roleName .. " not found") or "No player to kill") end
+        return
+    end
+    KILL.busy, KILL.stop = true, false
+    task.spawn(function()
+        local count = 0
+        local char, hum, root = myParts()
+        local home = root.CFrame
+        local function living()
+            local _, h, r = myParts()
+            return alive and h == hum and r == root and h.Health > 0 and r.Parent ~= nil
+        end
+        pcall(function()
+            for _, e in ipairs(list) do
+                if KILL.stop or not living() then break end
+                local t0 = os.clock()
+                while living() and not KILL.stop and os.clock() - t0 < KILL_PER_PLAYER do
+                    local thum, troot = liveParts(e.plr)
+                    if not thum then break end   -- dead, respawning or gone
+                    local knife = equip("Knife")
+                    if not knife then break end
+                    local pos = troot.Position - troot.CFrame.LookVector * 2.5   -- right behind him
+                    root.CFrame = CFrame.lookAt(pos, Vector3.new(troot.Position.X, pos.Y, troot.Position.Z))
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    if knife.Parent == char then stab(knife, e.plr.Character) end
+                    task.wait(0.1)
+                end
+                if e.plr.Parent and isDead(e.plr) then count = count + 1 end
+            end
+        end)
+        if living() then   -- back to where it started (only while still alive)
+            root.CFrame = home
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+        KILL.busy = false
+        if not quiet then notify("Kill: " .. count .. " killed", "success") end
+    end)
+end
+
+local function killAll() killRun(nil, false) end
+local function killSheriff() killRun("Sheriff", false) end
+
+-- the Loop Fling toggles (Murderer tab and Sheriff tab share this callback)
+local function onLoopFling(v)
+    if v then
+        setFlingMode(true)
+    elseif not (S.loopMurd or S.loopSher) then
+        FLING.stop = true
+        setFlingMode(false)
+    end
+end
+
+-- ------------------------------------------------------------
 -- Menu spec (used by Slate AND by the simple menu)
 -- label  : { "label", text }
 -- toggle : { "toggle", name, key, callback }
@@ -1838,8 +1974,26 @@ local UI = {
             { "label", "Executor: ...", "exec" },
         } },
     } },
-    { tab = "Combat", icon = "crosshair", sections = {
-        { name = "Sheriff", items = {
+    { tab = "Murderer", icon = "skull", sections = {
+        { name = "Kill", items = {
+            { "button", "Kill All", killAll },
+            { "button", "Kill Sheriff", killSheriff },
+            { "button", "Stop Kill", function() KILL.stop = true end },
+            { "toggle", "Loop Kill All", "loopKill" },
+        } },
+        { name = "Knife", items = {
+            { "toggle", "Kill Aura", "aura" },
+            { "slider", "Kill Aura Range", "auraRange", 5, 80, 3 },
+            { "button", "Throw Knife", function() throwKnife() end },
+        } },
+        { name = "Against the Sheriff", items = {
+            { "button", "Teleport to Sheriff", function() tpToRole("Sheriff") end },
+            { "button", "Fling Sheriff", function() flingRole("Sheriff") end },
+            { "toggle", "Loop Fling Sheriff", "loopSher", onLoopFling },
+        } },
+    } },
+    { tab = "Sheriff", icon = "shield", sections = {
+        { name = "Gun", items = {
             { "toggle", "Auto Shoot Murderer", "autoShoot", function(v)
                 if v and not installHooks() then
                     notify("Hooks are not supported, Auto Shoot will use the camera only")
@@ -1847,11 +2001,13 @@ local UI = {
             end },
             { "toggle", "Auto Grab Gun", "gun" },
         } },
-        { name = "Murderer", items = {
-            { "toggle", "Kill Aura", "aura" },
-            { "slider", "Kill Aura Range", "auraRange", 5, 80, 3 },
-            { "button", "Throw Knife", function() throwKnife() end },
+        { name = "Against the Murderer", items = {
+            { "button", "Teleport to Murderer", function() tpToRole("Murderer") end },
+            { "button", "Fling Murderer", function() flingRole("Murderer") end },
+            { "toggle", "Loop Fling Murderer", "loopMurd", onLoopFling },
         } },
+    } },
+    { tab = "Combat", icon = "crosshair", sections = {
         { name = "Silent Aim", items = {
             { "toggle", "Silent Aim", "silent", function(v)
                 if v and not installHooks() then
@@ -1892,10 +2048,6 @@ local UI = {
             { "toggle", "Infinite Jump", "infjump" },
             { "toggle", "Noclip", "noclip" },
         } },
-        { name = "Teleport", items = {
-            { "button", "Teleport to Sheriff", function() tpToRole("Sheriff") end },
-            { "button", "Teleport to Murderer", function() tpToRole("Murderer") end },
-        } },
     } },
     { tab = "Visuals", icon = "eye", sections = {
         { name = "Players", items = {
@@ -1914,8 +2066,6 @@ local UI = {
     } },
     { tab = "Fling", icon = "wind", sections = {
         { name = "Quick Fling", items = {
-            { "button", "Fling Murderer", function() flingRole("Murderer") end },
-            { "button", "Fling Sheriff", function() flingRole("Sheriff") end },
             { "button", "Fling Nearest", flingNearest },
             { "button", "Fling All", flingAll },
             { "button", "Stop Fling", function()
@@ -1932,24 +2082,6 @@ local UI = {
             { "button", "Refresh Players", function()
                 local n = refreshPlayerList()
                 notify(n .. " players in the server")
-            end },
-        } },
-        { name = "Loop Fling", items = {
-            { "toggle", "Loop Fling Murderer", "loopMurd", function(v)
-                if v then
-                    setFlingMode(true)
-                elseif not (S.loopMurd or S.loopSher) then
-                    FLING.stop = true
-                    setFlingMode(false)
-                end
-            end },
-            { "toggle", "Loop Fling Sheriff", "loopSher", function(v)
-                if v then
-                    setFlingMode(true)
-                elseif not (S.loopMurd or S.loopSher) then
-                    FLING.stop = true
-                    setFlingMode(false)
-                end
             end },
         } },
         { name = "Protection", items = {
@@ -2022,7 +2154,7 @@ end
 -- ------------------------------------------------------------
 local SETTINGS_FILE = "MM2Hub_settings.json"
 local canFile = typeof(readfile) == "function" and typeof(writefile) == "function"
-local NO_SAVE = { fly = true, noclip = true, coins = true, loopMurd = true, loopSher = true, flingPick = true }   -- these always start off
+local NO_SAVE = { fly = true, noclip = true, coins = true, loopMurd = true, loopSher = true, flingPick = true, loopKill = true }   -- these always start off
 
 local RANGE, CHOICES = {}, {}
 for _, t in ipairs(UI) do
@@ -2920,6 +3052,14 @@ loop(0.3, function()
     end
 end)
 
+-- loop kill: kills everybody again and again while you are the Murderer
+loop(0.5, function()
+    if not S.loopKill or killBlocked() then return end
+    if #killTargets(nil) == 0 then return 1 end
+    killRun(nil, true)
+    return 1
+end)
+
 -- combat: kill aura (murderer)
 loop(0.12, function()
     local char, hum, root = myParts()
@@ -3155,6 +3295,8 @@ env.__MM2_CLEANUP = function()
     pcall(saveSettings)   -- first: the resets below must not be saved
     alive = false
     FLING.stop = true
+    KILL.stop = true
+    S.loopKill = false
     S.silent = false
     SIL.lock = false
     env.__MM2_SIL3 = nil   -- hooks that stay installed become pass-through
