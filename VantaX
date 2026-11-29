@@ -1510,6 +1510,7 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     end
     local thead = plr.Character and plr.Character:FindFirstChild("Head")
     local strong = true   -- always the strongest method (no Fling Mode option any more)
+    local PUSH = Vector3.new(9e7, -9e8, 9e7)   -- the spin pushes DOWN (negative Y): the target is thrown towards the void
     local timeout = tonumber(S.flingTime) or 5
 
     FLING.busy = true
@@ -1538,11 +1539,11 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     -- constant thrust + constant velocity (the Humanoid resets velocity every physics step otherwise)
     local thrust = Instance.new("BodyThrust")
     thrust.Name = "MM2_Thrust"
-    thrust.Force = Vector3.new(9999, 9999, 9999)
+    thrust.Force = Vector3.new(9999, -9999, 9999)
     thrust.Location = root.Position
     local bvel = Instance.new("BodyVelocity")
     bvel.Name = "MM2_Vel"
-    bvel.Velocity = Vector3.new(9e8, 9e8, 9e8)
+    bvel.Velocity = Vector3.new(9e8, -9e8, 9e8)
     bvel.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
     pcall(function() thrust.Parent = root end)
     if strong then pcall(function() bvel.Parent = root end) end
@@ -1552,7 +1553,7 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     local spinning = true
     local stepConn = strong and RunService.Stepped:Connect(function()
         if spinning and root.Parent then
-            root.AssemblyLinearVelocity = Vector3.new(9e7, 9e8, 9e7)
+            root.AssemblyLinearVelocity = PUSH
             root.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8)
         end
     end) or nil
@@ -1581,7 +1582,7 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
         local function hit(base, offset, rot)
             local cf = CFrame.new(base.Position) * offset * rot
             root.CFrame = cf
-            root.AssemblyLinearVelocity = Vector3.new(9e7, 9e8, 9e7)
+            root.AssemblyLinearVelocity = PUSH
             root.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8)
             RunService.Heartbeat:Wait()
             if thrown() then flung = true end
@@ -1598,11 +1599,11 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
                 local rot = CFrame.Angles(math.rad(angle), 0, 0)
                 for _, off in ipairs({
                     CFrame.new(0, 1.5, 0) + ahead,
-                    CFrame.new(0, -1.5, 0) + ahead,
+                    CFrame.new(0, 2.5, 0) + ahead,
                     CFrame.new(2.25, 1.5, -2.25) + ahead,
-                    CFrame.new(-2.25, -1.5, 2.25) + ahead,
+                    CFrame.new(-2.25, 2.5, 2.25) + ahead,
                     CFrame.new(0, 1.5, 0) + thum.MoveDirection,
-                    CFrame.new(0, -1.5, 0) + thum.MoveDirection,
+                    CFrame.new(0, 2.5, 0) + thum.MoveDirection,
                 }) do
                     if hit(base, off, rot) then break end
                 end
@@ -1610,10 +1611,10 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
                 local walk, v = thum.WalkSpeed, speed / 1.25
                 local flat, up = CFrame.Angles(0, 0, 0), CFrame.Angles(math.rad(90), 0, 0)
                 for _, s in ipairs({
-                    { CFrame.new(0, 1.5, walk), up }, { CFrame.new(0, -1.5, -walk), flat },
+                    { CFrame.new(0, 1.5, walk), up }, { CFrame.new(0, 2.5, -walk), flat },
                     { CFrame.new(0, 1.5, walk), up }, { CFrame.new(0, 1.5, v), up },
-                    { CFrame.new(0, -1.5, -v), flat }, { CFrame.new(0, 1.5, v), up },
-                    { CFrame.new(0, -1.5, 0), flat },
+                    { CFrame.new(0, 2.5, -v), flat }, { CFrame.new(0, 1.5, v), up },
+                    { CFrame.new(0, 2.5, 0), flat },
                 }) do
                     if hit(base, s[1], s[2]) then break end
                 end
