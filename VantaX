@@ -3095,18 +3095,36 @@ local function watchDeathForGrab(char)
     track(hum.Died:Connect(function()
         GRABBLOCK.on, GRABBLOCK.murd = true, lastMurd
     end))
+    track(hum:GetPropertyChangedSignal("Health"):Connect(function()   -- deaths that never fire Died
+        if hum.Health <= 0 then GRABBLOCK.on, GRABBLOCK.murd = true, lastMurd end
+    end))
 end
 watchDeathForGrab(lp.Character)
 track(lp.CharacterAdded:Connect(function(char)
     task.defer(watchDeathForGrab, char)
 end))
 
+local roundEndedAt   -- since when nobody holds a knife or a gun
 loop(0.1, function()
+    -- dead right now: block (covers a death the events above missed)
+    local _, h = myParts()
+    if h and h.Health <= 0 and not GRABBLOCK.on then GRABBLOCK.on, GRABBLOCK.murd = true, lastMurd end
+
     if GRABBLOCK.on then
         local m = GRABBLOCK.murd
-        local newRound = (m == nil or m == lp) and (lastMurd ~= nil and lastMurd ~= lp and lastMurd ~= m)
-            or (m ~= nil and m ~= lp and (lastMurd == nil or lastMurd ~= m))
-        if newRound then GRABBLOCK.on = false end
+        -- a different murderer than the one you died to = a new round (never decided on an unseen murderer)
+        local newRound = m ~= nil and lastMurd ~= nil and lastMurd ~= m
+        -- nobody holds a knife or a gun for 4 s = the round is over
+        if lastMurd == nil and lastSher == nil then
+            roundEndedAt = roundEndedAt or os.clock()
+            if os.clock() - roundEndedAt > 4 then newRound = true end
+        else
+            roundEndedAt = nil
+        end
+        if newRound then
+            GRABBLOCK.on = false
+            roundEndedAt = nil
+        end
     end
     if S.gun and not GRABBLOCK.on then grabGun(false) end
 end)
