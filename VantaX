@@ -1457,13 +1457,13 @@ end
 -- Fling
 -- The character sits on the target and spins at a huge speed, so the physics contact throws him away.
 -- It only works if players collide with each other in MM2 (NOT VERIFIED against the real game).
--- Each fling keeps going until the target is thrown away (or you press Stop Fling); Fling All gives up on
--- one player after FLING_BATCH_MAX seconds so it can move on to the next.
+-- Each fling keeps going until the target is thrown away (or you press Stop Fling), and gives up after
+-- FLING_TIMEOUT seconds if it could not throw him (Fling All then moves on to the next player).
 -- Fling mode: the first fling you start pauses Anti Fling (it would switch the players' collision off and
 -- the fling needs it). It stays paused until you press Stop Fling and no Loop Fling toggle is on.
 -- Noclip is also paused while a fling runs, then you are put back where you were.
 -- ------------------------------------------------------------
-local FLING_BATCH_MAX = 12
+local FLING_TIMEOUT = 5   -- seconds: a fling that has not thrown the target by then gives up
 
 local function setFlingMode(on)
     if on and not FLING.active and S.antiFling then notify("Anti Fling paused while flinging") end
@@ -1552,9 +1552,9 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
     end)
 
     local flung, reason = false, nil
+    local t0 = os.clock()
     pcall(function()
-        local t0 = os.clock()
-        local limit = inBatch and FLING_BATCH_MAX or math.huge
+        local limit = FLING_TIMEOUT
         local angle = 0
         local lastPos = troot.Position
 
@@ -1614,6 +1614,10 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
             end
         end
     end)
+
+    if not flung and not reason and alive and not FLING.stop and os.clock() - t0 >= FLING_TIMEOUT then
+        reason = "Could not fling " .. plr.DisplayName .. " (gave up after " .. FLING_TIMEOUT .. "s)"
+    end
 
     -- stop the spin first, then take the thrust off and go back to where the fling was started
     spinning = false
