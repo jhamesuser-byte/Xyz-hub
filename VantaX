@@ -55,8 +55,9 @@ local CFG = {
 }
 
 -- fling state: busy = a fling (or a batch) is running, stop = cancel request
-local FLING = { busy = false, stop = false, sel = nil, active = false }   -- active = fling mode: Anti Fling stays paused
+local FLING = { busy = false, stop = false, sel = nil, active = false }   -- active = a Loop Fling toggle is on
 local showSelected, PLAYER_DD   -- set further down (player picker of the Fling tab)
+local antiRestore   -- Anti Fling: gives the other players' collision back (set further down)
 
 local COLORS = {
     Murderer = Color3.fromRGB(255, 60, 60),
@@ -1459,9 +1460,8 @@ end
 -- It only works if players collide with each other in MM2 (NOT VERIFIED against the real game).
 -- Each fling keeps going until the target is thrown away (or you press Stop Fling), and gives up after
 -- the Fling Timeout if it could not throw him (Fling All then moves on to the next player).
--- Fling mode: a fling pauses Anti Fling while it runs (it would switch the players' collision off and the
--- fling needs it). It comes back as soon as the fling ends (or you press Stop Fling), unless a Loop Fling
--- toggle is on.
+-- Anti Fling is switched off while a fling runs (it switches the players' collision off and the fling needs it)
+-- and comes back as soon as the fling ends.
 -- Noclip is also paused while a fling runs, then you are put back where you were.
 -- ------------------------------------------------------------
 -- Fling Timeout (menu, default 5 s): a fling that has not thrown the target by then gives up
@@ -1469,7 +1469,6 @@ end
 -- velocity re-applied before every physics step (stronger on paper, NOT VERIFIED against the real game)
 
 local function setFlingMode(on)
-    if on and not FLING.active and S.antiFling then notify("Anti Fling paused while flinging") end
     FLING.active = on
 end
 
@@ -1515,6 +1514,7 @@ local function flingPlayer(plr, quiet, inBatch, homeCF)
 
     FLING.busy = true
     setFlingMode(true)
+    if antiRestore then antiRestore() end   -- the fling needs the collision: Anti Fling stays off while it runs
     if not inBatch then FLING.stop = false end
     local home = homeCF or root.CFrame   -- where you were when you started: you come back here when it ends
     local oldFall = workspace.FallenPartsDestroyHeight
@@ -3239,66 +3239,46 @@ track(lp.Idled:Connect(function()
 end))
 
 -- protection (defensive, local only)
--- Anti Fling: while on, every other player's body parts stop colliding with you, so you walk through them.
--- Turning it off, or entering fling mode (any fling started, until Stop Fling), gives their collision back.
-local antiSaved = {}   -- part -> its original CanCollide
-track(RunService.Stepped:Connect(function()
-    if S.antiFling and not FLING.busy and not FLING.active then
+-- Anti Fling: while on, every other player's body parts stop colliding with you (on your screen), so they walk
+-- through you, never touch you and cannot throw you. It runs before every physics step (Stepped) and again after
+-- it (Heartbeat), also on parts that appear later (tools, accessories, respawns). It is off while YOUR fling runs
+-- (the fling needs the collision) and every part is given its collision back when you turn it off.
+local antiSaved = {}   -- part -> true: parts whose collision this switched off
+antiRestore = function()
+    for part in pairs(antiSaved) do
+        if part.Parent then part.CanCollide = true end
+    end
+    antiSaved = {}
+end
+local function antiStep()
+    if S.antiFling and not FLING.busy then
         for _, plr in ipairs(Players:GetPlayers()) do
             local c = plr ~= lp and plr.Character
             if c then
-                for _, p in ipairs(c:GetDescendants()) do
-                    if p:IsA("BasePart") and p.CanCollide then
-                        antiSaved[p] = true
-                        p.CanCollide = false
+                for _, part in ipairs(c:GetDescendants()) do
+                    if part:IsA("BasePart") and part.CanCollide then
+                        antiSaved[part] = true
+                        part.CanCollide = false
                     end
                 end
             end
         end
     elseif next(antiSaved) then
-        for p in pairs(antiSaved) do
-            if p.Parent then p.CanCollide = true end
-        end
-        antiSaved = {}
+        antiRestore()
     end
-end))
+end
+track(RunService.Stepped:Connect(antiStep))
+track(RunService.Heartbeat:Connect(antiStep))
 
--- Anti Void: remember the last normal position and snap back to it.
--- Anti Fling (second layer): a speed that normal movement never reaches means somebody is throwing us: stop the
--- spin and go back to where we were 0.4 s earlier.
+-- Anti Void: remember the last normal position and snap back to it
 local safeCF
-local safeHist = {}   -- recent normal positions: { t = time, cf = CFrame }
 track(RunService.Heartbeat:Connect(function()
-    local char, hum, root = myParts()
+    local _, hum, root = myParts()
     if not hum or not root or hum.Health <= 0 then
         safeCF = nil
-        safeHist = {}
         return
     end
     if FLING.busy then return end   -- our own fling: do not snap back
-
-    if S.antiFling and not FLING.active then
-        local v = root.AssemblyLinearVelocity.Magnitude
-        local w = root.AssemblyAngularVelocity.Magnitude
-        if v > 300 or w > 100 then
-            local now = os.clock()
-            local back
-            for i = #safeHist, 1, -1 do
-                if now - safeHist[i].t >= 0.4 then back = safeHist[i].cf break end
-            end
-            back = back or (safeHist[1] and safeHist[1].cf) or safeCF
-            for _, d in ipairs(char:GetDescendants()) do
-                if d:IsA("BasePart") then
-                    d.AssemblyLinearVelocity = Vector3.zero
-                    d.AssemblyAngularVelocity = Vector3.zero
-                end
-            end
-            if back then char:PivotTo(back) end
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-            return
-        end
-    end
-
     local voided = S.antiVoid and root.Position.Y < workspace.FallenPartsDestroyHeight + CFG.voidMargin
     if voided then
         if safeCF then
@@ -3308,9 +3288,6 @@ track(RunService.Heartbeat:Connect(function()
         end
     else
         safeCF = root.CFrame
-        local now = os.clock()
-        safeHist[#safeHist + 1] = { t = now, cf = safeCF }
-        while #safeHist > 1 and now - safeHist[1].t > 2 do table.remove(safeHist, 1) end
     end
 end))
 
@@ -3331,6 +3308,7 @@ env.__MM2_CLEANUP = function()
     S.fullbright = false
     if curTween then pcall(function() curTween:Cancel() end) end
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(antiRestore)   -- Anti Fling: give everybody their collision back
     pcall(flyOff)
     if wasNoclip then
         wasNoclip = false
