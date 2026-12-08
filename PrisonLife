@@ -1,3 +1,16 @@
+-- Prison Life Hub (Slate) - v2
+-- Features: team-aware ESP, Aimbot (camera), Silent Aim (hooks), FOV circle, movement utilities, gun grab
+-- Teams used by the game: Guards / Inmates / Criminals.
+-- v2 changes (based on the ammo report taken on a mobile device):
+--   * Infinite Ammo: reloads the instant the magazine is empty by calling the game's OWN reload function of the gun that is
+--     equipped right now (the old version could pick the function of an old equip) or by sending a touch on TouchReloadButton
+--     straight to the game's InputBegan handler (the game reads touches there, not the button's events).
+--   * Auto Shoot: shoots Criminals by default, equips a gun from the backpack when none (or a Taser / handcuffs) is in hand,
+--     and fires through the game's own input handler (hold for automatic guns, one tap per frame for the others), which is the
+--     fastest the gun and the server allow. It does not call ShootEvent directly (its payload is unknown).
+-- NOT verified in the game: the fake touch is accepted by the game's input handler on every executor; if it is not, the
+-- script falls back to Tool:Activate. Use "Copy Ammo Report" in the Gun Mods tab and send it if something still fails.
+
 local SLATE_URL = "https://raw.githubusercontent.com/PulseZax/Slate/refs/heads/main/.lua"
 
 local Players      = game:GetService("Players")
@@ -18,7 +31,7 @@ local function track(c) conns[#conns + 1] = c return c end
 -- ------------------------------------------------------------
 local S = {
     -- visuals
-    esp = true, espTeamCheck = false, espNames = true, espDist = true, espHealth = true, espBar = true, espTeamColor = true, espMaxDist = 1500,
+    esp = true, espTeamCheck = false, espNames = true, espDist = true, espHealth = true, espBox = true, espMaxDist = 1500,
     fullbright = false,
     -- targeting (shared by aimbot and silent aim)
     targetMode = "Auto", wallCheck = true,
@@ -32,14 +45,9 @@ local S = {
     fireRate = false, fireDelay = 100, rapidFire = false,
     -- gun mods
     infAmmo = false, topUp = true, fastReload = false, noRecoil = false, forceAuto = false,
-    safeMods = true,   -- keeps FireRate / ReloadTime within 20% of the gun's own values (the server refuses much faster ones)
     autoReloadDelay = 0,   -- ms to wait after the magazine is empty before the automatic reload (0 = at once)
     -- movement
     speed = false, speedVal = 30, jump = false, jumpVal = 80, infjump = false, noclip = false,
-    fly = false, flySpeed = 60, flyCar = false, flyCarSpeed = 80,
-    -- sounds
-    hitSound = false, hitSoundId = "Ping", hitVolume = 100, killSound = false, killSoundId = "Bass", killVolume = 100,
-    hitMarker = false, damageNumbers = false, killNotify = false,
     -- misc
     antiafk = true,
     -- gun pickup
@@ -80,7 +88,6 @@ end
 
 loadSettings()
 S.rapidFire = false   -- the Rapid Fire option was removed: an old saved "on" must not stay active
-S.fly, S.flyCar, S.noclip = false, false, false   -- never start flying / noclipping from an old saved setting
 S.topUp, S.autoReloadDelay = true, 0   -- Top Up and Reload Delay left the menu: fixed values, old saved ones are ignored
 
 -- auto save: writes only when something changed
@@ -152,219 +159,11 @@ end
 -- ------------------------------------------------------------
 -- Helpers
 -- ------------------------------------------------------------
--- Notifications: toasts stacked in the top-right corner (slide in, timer bar, click to dismiss), the same ones as the MM2 hub.
--- notify(msg, kind, title): kind = "info" | "success" | "warn" | "error" | "kill"; without a kind it is guessed from the text.
-local TweenService = game:GetService("TweenService")
-local NOTIFY = { gui = nil, list = nil, order = 0, last = {} }
-local notify
-do
-    local WIDTH, MAX = 215, 4
-    local KINDS = {
-        info     = { color = Color3.fromRGB(168, 100, 255), title = "Prison Life Hub" },
-        success  = { color = Color3.fromRGB(190, 140, 255), title = "Success" },
-        warn     = { color = Color3.fromRGB(140, 90, 230),  title = "Notice" },
-        error    = { color = Color3.fromRGB(125, 70, 215),  title = "Error" },
-        kill     = { color = Color3.fromRGB(255, 70, 70),   title = "Kill" },
-    }
-
-    local function guessKind(msg)
-        local m = msg:lower()
-        if m:find("error", 1, true) then return "error" end
-        for _, w in ipairs({ "not found", "no ", "failed", "could not", "unavailable", "invalid", "not ready",
-            "not available", "cannot", "already", "turn ", "you are", "pick a", "sitting", "paused", "stuck", "not supported" }) do
-            if m:find(w, 1, true) then return "warn" end
-        end
-        for _, w in ipairs({ "flung", "grabbed", " done" }) do
-            if m:find(w, 1, true) then return "success" end
-        end
-        return "info"
-    end
-
-    local function ensureGui()
-        if NOTIFY.gui and NOTIFY.gui.Parent then return true end
-        local gui = Instance.new("ScreenGui")
-        gui.Name = "MM2_Notify"
-        gui.ResetOnSpawn = false
-        gui.IgnoreGuiInset = true
-        gui.DisplayOrder = 2147483000
-        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-        local parents = {
-            function() return (typeof(gethui) == "function") and gethui() or nil end,
-            function() return lp:FindFirstChildOfClass("PlayerGui") end,
-            function() return game:GetService("CoreGui") end,
-        }
-        local mounted = false
-        for _, getParent in ipairs(parents) do
-            local ok = pcall(function() gui.Parent = getParent() end)
-            if ok and gui.Parent then mounted = true break end
-        end
-        if not mounted then
-            pcall(function() gui:Destroy() end)
-            return false
-        end
-        local list = Instance.new("Frame")
-        list.Name = "List"
-        list.BackgroundTransparency = 1
-        list.AnchorPoint = Vector2.new(1, 0)
-        list.Position = UDim2.new(1, -12, 0, 56)
-        list.Size = UDim2.fromOffset(WIDTH, 0)
-        list.AutomaticSize = Enum.AutomaticSize.Y
-        list.Parent = gui
-        local layout = Instance.new("UIListLayout")
-        layout.Padding = UDim.new(0, 5)
-        layout.SortOrder = Enum.SortOrder.LayoutOrder
-        layout.HorizontalAlignment = Enum.HorizontalAlignment.Right
-        layout.Parent = list
-        NOTIFY.gui, NOTIFY.list = gui, list
-        return true
-    end
-
-    local function dismiss(holder)
-        if not (holder and holder.Parent) or holder:GetAttribute("Closing") then return end
-        holder:SetAttribute("Closing", true)
-        pcall(function()
-            local toast = holder:FindFirstChild("Toast")
-            if toast then
-                TweenService:Create(toast, TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.In),
-                    { Position = UDim2.new(1, 40, 0, 0) }):Play()
-            end
-        end)
-        task.delay(0.26, function()
-            pcall(function()
-                if not holder.Parent then return end
-                holder.AutomaticSize = Enum.AutomaticSize.None
-                holder.Size = UDim2.fromOffset(WIDTH, holder.AbsoluteSize.Y)
-                local t = TweenService:Create(holder, TweenInfo.new(0.18, Enum.EasingStyle.Quad),
-                    { Size = UDim2.fromOffset(WIDTH, 0) })
-                t.Completed:Connect(function() pcall(function() holder:Destroy() end) end)
-                t:Play()
-            end)
-        end)
-    end
-
-    local function label(parent, text, font, size, color, order)
-        local l = Instance.new("TextLabel")
-        l.BackgroundTransparency = 1
-        l.Size = UDim2.new(1, 0, 0, 0)
-        l.AutomaticSize = Enum.AutomaticSize.Y
-        l.Font = font
-        l.TextSize = size
-        l.TextColor3 = color
-        l.TextXAlignment = Enum.TextXAlignment.Left
-        l.TextYAlignment = Enum.TextYAlignment.Top
-        l.TextWrapped = true
-        l.Text = text
-        l.LayoutOrder = order
-        l.Parent = parent
-        return l
-    end
-
-    notify = function(msg, kind, title)
-        msg = tostring(msg)
-        local now = os.clock()
-        if NOTIFY.last[msg] and now - NOTIFY.last[msg] < 1.5 then return end   -- same text again: ignore
-        NOTIFY.last[msg] = now
-        pcall(function()
-            if not alive or not ensureGui() then return end
-            local k = KINDS[kind or guessKind(msg)] or KINDS.info
-            local duration = math.clamp(1.8 + #msg * 0.03, 2.5, 5)
-
-            -- keep at most MAX toasts on screen: the oldest one leaves
-            local shown = {}
-            for _, h in ipairs(NOTIFY.list:GetChildren()) do
-                if h:IsA("Frame") and not h:GetAttribute("Closing") then shown[#shown + 1] = h end
-            end
-            table.sort(shown, function(a, b) return a.LayoutOrder < b.LayoutOrder end)
-            for i = 1, #shown - MAX + 1 do dismiss(shown[i]) end
-
-            NOTIFY.order = NOTIFY.order + 1
-            local holder = Instance.new("Frame")
-            holder.Name = "Holder"
-            holder.BackgroundTransparency = 1
-            holder.Size = UDim2.fromOffset(WIDTH, 0)
-            holder.AutomaticSize = Enum.AutomaticSize.Y
-            holder.LayoutOrder = NOTIFY.order
-            holder.Parent = NOTIFY.list
-
-            local toast = Instance.new("Frame")
-            toast.Name = "Toast"
-            toast.Size = UDim2.new(1, 0, 0, 0)
-            toast.AutomaticSize = Enum.AutomaticSize.Y
-            toast.Position = UDim2.new(1, 40, 0, 0)   -- starts off to the right and slides in
-            toast.BackgroundColor3 = Color3.fromRGB(22, 14, 34)
-            toast.BackgroundTransparency = 0.05
-            toast.BorderSizePixel = 0
-            toast.Parent = holder
-            local corner = Instance.new("UICorner")
-            corner.CornerRadius = UDim.new(0, 8)
-            corner.Parent = toast
-            local stroke = Instance.new("UIStroke")
-            stroke.Color = k.color
-            stroke.Transparency = 0.45
-            stroke.Thickness = 1
-            stroke.Parent = toast
-
-            local accent = Instance.new("Frame")   -- colored strip on the left
-            accent.Position = UDim2.new(0, 6, 0, 8)
-            accent.Size = UDim2.new(0, 3, 1, -16)
-            accent.BackgroundColor3 = k.color
-            accent.BorderSizePixel = 0
-            accent.Parent = toast
-            local ac = Instance.new("UICorner")
-            ac.CornerRadius = UDim.new(1, 0)
-            ac.Parent = accent
-
-            local content = Instance.new("Frame")
-            content.BackgroundTransparency = 1
-            content.Position = UDim2.new(0, 16, 0, 0)
-            content.Size = UDim2.new(1, -24, 0, 0)
-            content.AutomaticSize = Enum.AutomaticSize.Y
-            content.Parent = toast
-            local pad = Instance.new("UIPadding")
-            pad.PaddingTop = UDim.new(0, 7)
-            pad.PaddingBottom = UDim.new(0, 12)
-            pad.Parent = content
-            local lay = Instance.new("UIListLayout")
-            lay.Padding = UDim.new(0, 2)
-            lay.SortOrder = Enum.SortOrder.LayoutOrder
-            lay.Parent = content
-            label(content, string.upper(title or k.title), Enum.Font.GothamBold, 9, k.color, 1)
-            label(content, msg, Enum.Font.GothamMedium, 11, Color3.fromRGB(240, 232, 250), 2)
-
-            local track = Instance.new("Frame")   -- timer bar
-            track.Position = UDim2.new(0, 16, 1, -5)
-            track.Size = UDim2.new(1, -24, 0, 2)
-            track.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-            track.BackgroundTransparency = 0.9
-            track.BorderSizePixel = 0
-            track.Parent = toast
-            local fill = Instance.new("Frame")
-            fill.Size = UDim2.new(1, 0, 1, 0)
-            fill.BackgroundColor3 = k.color
-            fill.BorderSizePixel = 0
-            fill.Parent = track
-            for _, f in ipairs({ track, fill }) do
-                local c = Instance.new("UICorner")
-                c.CornerRadius = UDim.new(1, 0)
-                c.Parent = f
-            end
-
-            toast.InputBegan:Connect(function(input)
-                if input.UserInputType == Enum.UserInputType.MouseButton1
-                    or input.UserInputType == Enum.UserInputType.Touch then
-                    dismiss(holder)
-                end
-            end)
-
-            TweenService:Create(toast, TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-                { Position = UDim2.new(0, 0, 0, 0) }):Play()
-            TweenService:Create(fill, TweenInfo.new(duration, Enum.EasingStyle.Linear),
-                { Size = UDim2.new(0, 0, 1, 0) }):Play()
-            task.delay(duration, function() dismiss(holder) end)
-        end)
-    end
+local function notify(msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Prison Life Hub", Text = tostring(msg), Duration = 3 })
+    end)
 end
-
 
 local function httpGet(url)
     local ok, res = pcall(function() return game:HttpGet(url) end)
@@ -665,64 +464,96 @@ end
 -- ESP
 -- ------------------------------------------------------------
 local marks = {}
+local espLayer   -- full-screen Frame inside fovGui (created right after fovGui, below)
 
 local function clearMark(plr)
     local m = marks[plr]
     if m then
         pcall(function() m.hl:Destroy() end)
-        pcall(function() m.bb:Destroy() end)
+        pcall(function() m.box:Destroy() end)
         marks[plr] = nil
     end
 end
 local function clearAll() for plr in pairs(marks) do clearMark(plr) end end
 
+local function espFrame(parent, pos, size, anchor)
+    local f = Instance.new("Frame")
+    f.BorderSizePixel = 0
+    f.AnchorPoint = anchor or Vector2.zero
+    f.Position, f.Size = pos, size
+    f.Parent = parent
+    return f
+end
+
+local function espText(parent, anchor, pos, size)
+    local t = Instance.new("TextLabel")
+    t.BackgroundTransparency = 1
+    t.AnchorPoint = anchor
+    t.Position = pos
+    t.Size = UDim2.fromOffset(160, size + 2)
+    t.Font = Enum.Font.GothamMedium
+    t.TextSize = size
+    t.TextStrokeColor3 = Color3.new(0, 0, 0)
+    t.TextStrokeTransparency = 0.5
+    t.Text = ""
+    t.Parent = parent
+    return t
+end
+
+-- One mark per player: a soft highlight + a screen-space frame (corner box, health bar on the LEFT side of the body, small
+-- name above and distance below). The frame is moved every frame (updateEsp), the rest is refreshed every 0.15 s.
 local function ensureMark(plr, char)
     local m = marks[plr]
-    if m and m.char == char and m.hl.Parent and m.bb.Parent then return m end
+    if m and m.char == char and m.hl.Parent and m.box.Parent then return m end
     clearMark(plr)
-    local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
-    if not head then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root and espLayer) then return nil end
+
     local hl = Instance.new("Highlight")
     hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    hl.FillTransparency = 0.6
+    hl.FillTransparency = 0.82
+    hl.OutlineTransparency = 0.4
     hl.Adornee = char
     hl.Parent = workspace.CurrentCamera or workspace
-    local bb = Instance.new("BillboardGui")
-    bb.Size = UDim2.fromOffset(190, 40)
-    bb.StudsOffset = Vector3.new(0, 3.2, 0)
-    bb.AlwaysOnTop = true
-    bb.Adornee = head
-    local tl = Instance.new("TextLabel")
-    tl.Size = UDim2.new(1, 0, 0, 24)
-    tl.BackgroundTransparency = 1
-    tl.Font = Enum.Font.GothamBold
-    tl.TextSize = 13
-    tl.TextStrokeTransparency = 0
-    tl.TextYAlignment = Enum.TextYAlignment.Bottom
-    tl.Parent = bb
-    -- health bar: dark background + a fill that shrinks with the health (green / yellow / red, see refreshEsp)
-    local bar = Instance.new("Frame")
-    bar.AnchorPoint = Vector2.new(0.5, 0)
-    bar.Position = UDim2.new(0.5, 0, 0, 27)
-    bar.Size = UDim2.fromOffset(100, 8)
-    bar.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-    bar.BackgroundTransparency = 0.2
-    bar.BorderSizePixel = 0
-    bar.Parent = bb
-    local barStroke = Instance.new("UIStroke")
-    barStroke.Color = Color3.new(0, 0, 0)
-    barStroke.Thickness = 1
-    barStroke.Parent = bar
-    local fill = Instance.new("Frame")
-    fill.Size = UDim2.fromScale(1, 1)
-    fill.BackgroundColor3 = Color3.fromRGB(80, 230, 100)
-    fill.BorderSizePixel = 0
-    fill.Parent = bar
-    bb.Parent = head
-    m = { char = char, hl = hl, bb = bb, tl = tl, bar = bar, fill = fill }
+
+    local box = Instance.new("Frame")
+    box.Name = "Esp"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.Visible = false
+    box.Parent = espLayer
+
+    local H, V = UDim2.new(0.3, 0, 0, 1), UDim2.new(0, 1, 0.18, 0)   -- corner brackets
+    local corners = {
+        espFrame(box, UDim2.new(0, 0, 0, 0), H), espFrame(box, UDim2.new(1, 0, 0, 0), H, Vector2.new(1, 0)),
+        espFrame(box, UDim2.new(0, 0, 1, 0), H, Vector2.new(0, 1)), espFrame(box, UDim2.new(1, 0, 1, 0), H, Vector2.new(1, 1)),
+        espFrame(box, UDim2.new(0, 0, 0, 0), V), espFrame(box, UDim2.new(1, 0, 0, 0), V, Vector2.new(1, 0)),
+        espFrame(box, UDim2.new(0, 0, 1, 0), V, Vector2.new(0, 1)), espFrame(box, UDim2.new(1, 0, 1, 0), V, Vector2.new(1, 1)),
+    }
+
+    -- health bar beside the body (left), filled from the bottom
+    local barBg = espFrame(box, UDim2.new(0, -6, 0, 0), UDim2.new(0, 3, 1, 0))
+    barBg.BackgroundColor3 = Color3.new(0, 0, 0)
+    barBg.BackgroundTransparency = 0.45
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.new(0, 0, 0)
+    st.Transparency = 0.35
+    st.Thickness = 1
+    st.Parent = barBg
+    local barFill = espFrame(barBg, UDim2.new(0, 0, 1, 0), UDim2.new(1, 0, 1, 0), Vector2.new(0, 1))
+
+    local name = espText(box, Vector2.new(0.5, 1), UDim2.new(0.5, 0, 0, -3), 11)
+    name.TextColor3 = Color3.new(1, 1, 1)
+    local dist = espText(box, Vector2.new(0.5, 0), UDim2.new(0.5, 0, 1, 3), 10)
+    dist.TextColor3 = Color3.fromRGB(205, 205, 205)
+
+    m = { char = char, hum = hum, root = root, hl = hl, box = box, corners = corners,
+        barBg = barBg, barFill = barFill, name = name, dist = dist }
     marks[plr] = m
     return m
 end
+
 
 local fbOrig
 local function applyLighting()
@@ -753,23 +584,17 @@ local function refreshEsp()
             if S.esp and not teammate and char and hum and hum.Health > 0 and dist <= S.espMaxDist then
                 local m = ensureMark(plr, char)
                 if m then
-                    local col = Color3.fromRGB(255, 70, 70)
-                    if S.espTeamColor and plr.Team then col = plr.TeamColor.Color end
-                    m.hl.FillColor, m.hl.OutlineColor, m.tl.TextColor3 = col, col, col
-                    local parts = {}
-                    if S.espNames then parts[#parts + 1] = plr.DisplayName end
-                    if S.espHealth then parts[#parts + 1] = math.floor(hum.Health) .. " HP" end
-                    if S.espDist and myRoot then parts[#parts + 1] = math.floor(dist) .. "m" end
-                    m.tl.Text = table.concat(parts, " | ")
-                    -- health bar by stage: green above 60%, yellow from 30% to 60%, red below 30%
-                    local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                    local barCol = Color3.fromRGB(80, 230, 100)
-                    if frac < 0.3 then barCol = Color3.fromRGB(255, 70, 70)
-                    elseif frac < 0.6 then barCol = Color3.fromRGB(255, 210, 60) end
-                    m.fill.BackgroundColor3 = barCol
-                    m.fill.Size = UDim2.new(frac, 0, 1, 0)
-                    m.bar.Visible = S.espBar
-                    m.bb.Enabled = #parts > 0 or S.espBar
+                    local col = plr.Team and plr.TeamColor.Color or Color3.fromRGB(255, 70, 70)
+                    m.hl.FillColor, m.hl.OutlineColor = col, col
+                    for _, c in ipairs(m.corners) do
+                        c.BackgroundColor3 = col
+                        c.Visible = S.espBox
+                    end
+                    m.barBg.Visible = S.espHealth
+                    m.name.Text = plr.DisplayName
+                    m.name.Visible = S.espNames
+                    m.dist.Text = math.floor(dist) .. "m"
+                    m.dist.Visible = S.espDist and myRoot ~= nil
                 end
             else
                 clearMark(plr)
@@ -778,6 +603,33 @@ local function refreshEsp()
     end
     applyLighting()
 end
+
+-- every frame: the box follows the character (feet to above the head), the bar follows the health
+local function updateEsp()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    for _, m in pairs(marks) do
+        local hum, root = m.hum, m.root
+        local shown = false
+        if hum and root and root.Parent and hum.Health > 0 then
+            local top = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 2.9, 0))
+            local bot = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.1, 0))
+            local h = bot.Y - top.Y
+            if top.Z > 0 and bot.Z > 0 and h > 8 then
+                local w = h * 0.55
+                m.box.Position = UDim2.fromOffset(math.floor((top.X + bot.X) / 2 - w / 2), math.floor(top.Y))
+                m.box.Size = UDim2.fromOffset(math.floor(w), math.floor(h))
+                local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                m.barFill.Size = UDim2.new(1, 0, hp, 0)
+                m.barFill.BackgroundColor3 = Color3.fromHSV(hp * 0.33, 0.8, 1)   -- full = green, low = red
+                shown = true
+            end
+        end
+        m.box.Visible = shown
+    end
+end
+track(RunService.RenderStepped:Connect(function() pcall(updateEsp) end))
+
 
 track(Players.PlayerRemoving:Connect(function(p) clearMark(p) end))
 
@@ -800,6 +652,13 @@ do
         if ok and fovGui.Parent then mounted = true break end
     end
 end
+
+espLayer = Instance.new("Frame")
+espLayer.Name = "PL_Esp"
+espLayer.BackgroundTransparency = 1
+espLayer.BorderSizePixel = 0
+espLayer.Size = UDim2.fromScale(1, 1)
+espLayer.Parent = fovGui
 
 local function makeCircle(color)
     local f = Instance.new("Frame")
@@ -837,8 +696,6 @@ local GS = {
     scan  = setmetatable({}, { __mode = "k" }),   -- tool -> { stamp, since, at, tries, reported }
     stamp = setmetatable({}, { __mode = "k" }),   -- tool -> counter that grows on every Equipped
     bound = setmetatable({}, { __mode = "k" }),
-    pause = setmetatable({}, { __mode = "k" }),   -- tool -> os.clock() until which every mod is put back (watchdog)
-    wd    = setmetatable({}, { __mode = "k" }),   -- tool -> watchdog record
 }
 local GS_STABLE = { "Damage", "MaxAmmo", "Range", "AccurateRange" }   -- never modified, used to match table <-> tool
 
@@ -889,48 +746,17 @@ local function patchField(tbl, field, want, on)
     return 0
 end
 
-local liveTable   -- defined below (it needs GS.cache)
-
--- Why guns used to stop working: (1) the server enforces the gun's own FireRate and ReloadTime, so a client rate far
--- below them makes the client spend ammo / think the reload is over while the server refuses the shots; (2) the values were
--- written into EVERY matching table, also while the gun was shooting or reloading, which can desync the game's loop.
--- Now: only the LIVE table is written, only while the gun is idle, Safe Limits keeps the values near the gun's own, and a
--- watchdog puts everything back for 6 s when the gun looks stuck (see the mod loop).
 local function syncTables(tool)
     local list = GS.cache[tool]
     if not list then return 0 end
     local n = 0
-    local paused = os.clock() < (GS.pause[tool] or 0)   -- watchdog: everything is put back while paused
-    local rate = (S.fireRate or S.rapidFire) and not paused
-    local auto = (S.forceAuto or S.rapidFire) and not paused
-    local reload = S.fastReload and not paused
-    local spread = S.noRecoil and not paused
-    local idle = tool:GetAttribute("Local_IsShooting") ~= true and tool:GetAttribute("IsReloading") ~= true
-    local live = liveTable(tool)
-
-    -- on = write (only the live table, only while idle); a table that is not the live one gets its original back
-    local function put(t, field, want, on)
-        if on then
-            if t ~= live then return patchField(t, field, want, false) end
-            if not idle then return 0 end
-        end
-        return patchField(t, field, want, on)
-    end
-
+    local rate = S.fireRate or S.rapidFire
+    local auto = S.forceAuto or S.rapidFire
     for _, t in ipairs(list) do
-        local o = GS.orig[t]
-        local origRate = (o and o.FireRate) or rawget(t, "FireRate")
-        local origReload = (o and o.ReloadTime) or rawget(t, "ReloadTime")
-        local wantRate = math.max(S.fireDelay / 1000, 0.01)
-        local wantReload = 0.05
-        if S.safeMods then
-            if type(origRate) == "number" then wantRate = math.max(wantRate, origRate * 0.8) end
-            if type(origReload) == "number" then wantReload = math.max(wantReload, origReload * 0.8) end
-        end
-        n = n + put(t, "FireRate", wantRate, rate)
-        n = n + put(t, "AutoFire", true, auto)
-        n = n + put(t, "ReloadTime", wantReload, reload)
-        n = n + put(t, "SpreadRadius", 0, spread)   -- this game has no recoil field: spread is what exists
+        n = n + patchField(t, "FireRate", math.max(S.fireDelay / 1000, 0.01), rate)
+        n = n + patchField(t, "AutoFire", true, auto)
+        n = n + patchField(t, "ReloadTime", 0.05, S.fastReload)
+        n = n + patchField(t, "SpreadRadius", 0, S.noRecoil)   -- this game has no recoil field: spread is what exists
     end
     return n
 end
@@ -943,7 +769,7 @@ GS.reload = setmetatable({}, { __mode = "k" })
 GS.ar     = setmetatable({}, { __mode = "k" })
 
 -- the state table of the CURRENT equip: its EquipTime equals the tool's EquipTime attribute (older equips leave old tables)
-liveTable = function(tool)
+local function liveTable(tool)
     local list = GS.cache[tool]
     if not list or #list == 0 then return nil end
     local eq = tool:GetAttribute("EquipTime")
@@ -1412,18 +1238,6 @@ end)
 
 local ammoReport   -- defined with the Infinite Ammo loop
 
--- Hit sound: played on this client when a player loses health right after you shot. The sound files are Roblox client
--- sounds from memory (NOT verified): a missing file is just silent.
-local HIT_SOUNDS = {
-    Ping = "rbxasset://sounds/electronicpingshort.wav",
-    Oof  = "rbxasset://sounds/uuhhh.mp3",
-    Bass = "rbxasset://sounds/bass.mp3",
-    Snap = "rbxasset://sounds/snap.mp3",
-}
-local HIT_MENU = { "Ping", "Oof", "Bass", "Snap" }
-if not HIT_SOUNDS[S.hitSoundId] then S.hitSoundId = "Ping" end
-if not HIT_SOUNDS[S.killSoundId] then S.killSoundId = "Bass" end
-
 local UI = {
     { tab = "Aimbot", icon = "crosshair", sections = {
         { name = "Aimbot", items = {
@@ -1463,9 +1277,6 @@ local UI = {
             { "toggle", "Auto Reload", "infAmmo", function() applyMods() end },
             { "toggle", "Rapid Reload", "fastReload", function() applyMods() end },
         } },
-        { name = "Safety", items = {
-            { "toggle", "Safe Limits (recommended)", "safeMods", function() applyMods() end },
-        } },
         { name = "Weapon", items = {
             { "toggle", "No Spread (no recoil field exists)", "noRecoil", function() applyMods() end },
             { "toggle", "Force Auto Fire", "forceAuto", function() applyMods() end },
@@ -1481,27 +1292,13 @@ local UI = {
         { name = "ESP", items = {
             { "toggle", "Player ESP", "esp", function(v) if not v then clearAll() end end },
             { "toggle", "Team Check (hide teammates)", "espTeamCheck", function() clearAll() end },
-            { "toggle", "Team Color", "espTeamColor" },
             { "slider", "Max Distance", "espMaxDist", 100, 5000, 100 },
         } },
         { name = "ESP Info", items = {
             { "toggle", "Names", "espNames" },
-            { "toggle", "Health", "espHealth" },
-            { "toggle", "Health Bar (green / yellow / red)", "espBar" },
+            { "toggle", "Box", "espBox" },
+            { "toggle", "Health Bar", "espHealth" },
             { "toggle", "Distance", "espDist" },
-        } },
-        { name = "Hit Feedback", items = {
-            { "toggle", "Hit Sound", "hitSound" },
-            { "drop", "Hit Sound Type", "hitSoundId", HIT_MENU },
-            { "slider", "Hit Volume (%)", "hitVolume", 10, 200, 10 },
-            { "toggle", "Hit Marker (X on the crosshair)", "hitMarker" },
-            { "toggle", "Damage Numbers", "damageNumbers" },
-        } },
-        { name = "Kill Feedback", items = {
-            { "toggle", "Kill Sound", "killSound" },
-            { "drop", "Kill Sound Type", "killSoundId", HIT_MENU },
-            { "slider", "Kill Volume (%)", "killVolume", 10, 200, 10 },
-            { "toggle", "Kill Notify + Streak", "killNotify" },
         } },
         { name = "World", items = {
             { "toggle", "Fullbright", "fullbright", function() applyLighting() end },
@@ -1517,12 +1314,6 @@ local UI = {
                 if not v then local _, h = myParts() if h then h.JumpPower = 50 end end
             end },
             { "slider", "Jump Value", "jumpVal", 50, 200, 10 },
-        } },
-        { name = "Flight", items = {
-            { "toggle", "Fly", "fly" },
-            { "slider", "Fly Speed", "flySpeed", 20, 200, 10 },
-            { "toggle", "Fly Car (in a vehicle)", "flyCar" },
-            { "slider", "Fly Car Speed", "flyCarSpeed", 20, 300, 10 },
         } },
         { name = "Other", items = {
             { "toggle", "Infinite Jump", "infjump" },
@@ -1761,12 +1552,7 @@ end))
 local INF = { tool = nil, pos = 0, last = nil, good = nil, firedAt = 0, emptyAt = nil, total = 0, warned = false,
     blind = false, fn = setmetatable({}, { __mode = "k" }), announced = nil,
     lastShot = 0, prevAmmo = nil, ammoAtTry = nil, wasReloading = false, reloadStart = nil, lastReload = nil }
--- On a phone/tablet the VirtualInputManager methods ("key" = the R key, "guiTap" = a virtual mouse/touch click) make Roblox
--- switch to keyboard/mouse input mode: the touch controls (thumbstick) stop answering and the character stops walking
--- while the script keeps "pressing keys". They are only used on devices that have a keyboard.
-local TOUCH_ONLY = UIS.TouchEnabled and not UIS.KeyboardEnabled
-local INF_ORDER = TOUCH_ONLY and { "game", "tap0", "tap1", "tap2", "cas", "guiSignal", "activate" }
-    or { "game", "tap0", "tap1", "tap2", "cas", "guiSignal", "key", "guiTap", "activate" }
+local INF_ORDER = { "game", "tap0", "tap1", "tap2", "cas", "guiSignal", "key", "guiTap", "activate" }
 
 local function guiReloadButtons()
     local out = {}
@@ -1904,14 +1690,12 @@ local function attemptReload(name, tool, canShoot)
         end
         return fired
     elseif name == "guiTap" then
-        if TOUCH_ONLY then return false end
         local tapped = false
         for _, b in ipairs(guiReloadButtons()) do
             if guiTap(b) then tapped = true end
         end
         return tapped
     elseif name == "key" then
-        if TOUCH_ONLY then return false end
         return keyReload()
     end
     return false
@@ -2000,9 +1784,6 @@ local function infAmmoStep()
     if t and type(srv) == "number" and srv <= 0 and type(stLoc) == "number" and stLoc > 0 then
         pcall(function() t.Local_CurrentAmmo = 0 end)
     end
-
-    -- no method ever worked: do not hammer the game, one try every 8 s is enough
-    if INF.total >= 24 and not INF.good and now - INF.firedAt < 8 then return end
 
     local picked
     if INF.good and attemptReload(INF.good, tool, empty) then picked = INF.good end
@@ -2104,10 +1885,7 @@ task.spawn(function()
             if not GS.bound[tool] then
                 GS.bound[tool] = true
                 GS.stamp[tool] = 0
-                track(tool.Equipped:Connect(function()
-                    GS.stamp[tool] = (GS.stamp[tool] or 0) + 1
-                    GS.pause[tool], GS.wd[tool] = nil, nil
-                end))
+                track(tool.Equipped:Connect(function() GS.stamp[tool] = (GS.stamp[tool] or 0) + 1 end))
             end
             local now = os.clock()
             local rec = GS.scan[tool]
@@ -2130,24 +1908,6 @@ task.spawn(function()
             end
             if found > 0 then
                 pcall(syncTables, tool)
-                -- watchdog: the client says "shooting" but the server's ammo has not moved for 2 s (the server is refusing
-                -- the shots). Every mod is put back for 6 s so the gun starts working again.
-                local w = GS.wd[tool]
-                if not w then w = { since = nil, ammo = nil } GS.wd[tool] = w end
-                local curAmmo = tool:GetAttribute("CurrentAmmo")
-                if tool:GetAttribute("Local_IsShooting") == true and type(curAmmo) == "number" and curAmmo > 0
-                    and tool:GetAttribute("IsReloading") ~= true then
-                    if w.since == nil or w.ammo ~= curAmmo then w.since, w.ammo = now, curAmmo end
-                    if now - w.since > 2 and os.clock() >= (GS.pause[tool] or 0) then
-                        GS.pause[tool] = os.clock() + 6
-                        w.since = nil
-                        pcall(syncTables, tool)
-                        pcall(releaseInputs)
-                        notify("Gun mods paused for 6s: " .. tool.Name .. " looked stuck")
-                    end
-                else
-                    w.since = nil
-                end
                 if not rec.reported and rec.tries >= 2 then
                     rec.reported = true
                     notify("Gun mods active on " .. tool.Name .. " (" .. found .. " state table(s))")
@@ -2201,200 +1961,23 @@ track(RunService.Heartbeat:Connect(function()
     end
 end))
 
--- Noclip: every part of the character stops colliding (also new ones, such as a tool you equip) and, when it is turned off,
--- each part gets back exactly the CanCollide it had before.
-local NC = { orig = setmetatable({}, { __mode = "k" }), on = false }
-local function noclipRestore()
-    for p, v in pairs(NC.orig) do
-        if p.Parent then pcall(function() p.CanCollide = v end) end
-        NC.orig[p] = nil
-    end
-    NC.on = false
-end
+local wasNoclip = false
 track(RunService.Stepped:Connect(function()
     local char = lp.Character
     if not char then return end
     if S.noclip then
-        NC.on = true
+        wasNoclip = true
         for _, p in ipairs(char:GetDescendants()) do
-            if p:IsA("BasePart") then
-                if NC.orig[p] == nil then NC.orig[p] = p.CanCollide end
-                if p.CanCollide then p.CanCollide = false end
-            end
+            if p:IsA("BasePart") then p.CanCollide = false end
         end
-    elseif NC.on then
-        noclipRestore()
+    elseif wasNoclip then
+        wasNoclip = false
+        for _, n in ipairs({ "HumanoidRootPart", "Head", "Torso", "UpperTorso", "LowerTorso" }) do
+            local p = char:FindFirstChild(n)
+            if p and p:IsA("BasePart") then p.CanCollide = true end
+        end
     end
 end))
-
--- Fly (your character) and Fly Car (the vehicle you are sitting in). Made for the phone: the thumbstick moves you along
--- the direction the camera looks (look up and push forward to climb, look down to descend); the jump button goes up. On PC
--- Space goes up and Shift / Ctrl goes down. The vehicle follows the throttle / steer of its VehicleSeat, which is what the
--- thumbstick drives while you sit in it, and hovers when you let go.
-local FLY = { bv = nil, bg = nil }
-local function flyOff()
-    if FLY.bv then FLY.bv:Destroy() FLY.bv = nil end
-    if FLY.bg then FLY.bg:Destroy() FLY.bg = nil end
-    local _, hum = myParts()
-    if hum and hum.PlatformStand then hum.PlatformStand = false end
-end
-
-local function flyVertical()
-    local v = 0
-    if UIS:IsKeyDown(Enum.KeyCode.Space) then v = v + 1 end
-    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then v = v - 1 end
-    return v
-end
-
-track(RunService.Heartbeat:Connect(function()
-    local char, hum, root = myParts()
-    local cam = workspace.CurrentCamera
-    if not (char and hum and root and cam) or hum.Health <= 0 then
-        if FLY.bv or FLY.bg then flyOff() end
-        return
-    end
-    local seat = hum.SeatPart
-
-    if S.flyCar and seat then
-        if FLY.bv or FLY.bg then flyOff() end
-        local base = seat.AssemblyRootPart or seat
-        local throttle, steer = 0, 0
-        if seat:IsA("VehicleSeat") then throttle, steer = seat.ThrottleFloat, seat.SteerFloat end
-        local dir = cam.CFrame.LookVector * throttle + cam.CFrame.RightVector * steer + Vector3.new(0, flyVertical(), 0)
-        if dir.Magnitude > 1 then dir = dir.Unit end
-        pcall(function()
-            base.AssemblyLinearVelocity = dir * S.flyCarSpeed
-            base.AssemblyAngularVelocity = Vector3.zero
-        end)
-        return
-    end
-
-    if S.fly and not seat then
-        if not FLY.bv or FLY.bv.Parent ~= root then
-            flyOff()
-            FLY.bv = Instance.new("BodyVelocity")
-            FLY.bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
-            FLY.bv.Velocity = Vector3.zero
-            FLY.bv.Parent = root
-            FLY.bg = Instance.new("BodyGyro")
-            FLY.bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
-            FLY.bg.P = 9e4
-            FLY.bg.Parent = root
-        end
-        hum.PlatformStand = true
-        local lv = cam.CFrame:VectorToObjectSpace(hum.MoveDirection)
-        local dir = cam.CFrame.LookVector * (-lv.Z) + cam.CFrame.RightVector * lv.X
-        local up = flyVertical()
-        if hum.Jump then up = up + 1 end
-        dir = dir + Vector3.new(0, up, 0)
-        if dir.Magnitude > 1 then dir = dir.Unit end
-        FLY.bv.Velocity = dir * S.flySpeed
-        FLY.bg.CFrame = cam.CFrame
-    elseif FLY.bv or FLY.bg then
-        flyOff()
-    end
-end))
-
--- Combat feedback: hit sound, kill sound, hit marker, damage numbers, kill notify + streak.
--- A "hit" = a player (not you) loses health within 0.6 s of your shot; a "kill" = that player's health reaches 0 within
--- 1.5 s of your shot. Damage from someone else at the same moment can be counted by mistake. Detection reads the other
--- players' Humanoid health on this client only, so nothing is sent to the server.
-local FB = { hp = setmetatable({}, { __mode = "k" }), lastShot = -10, lastSound = 0, streak = 0 }
-local TweenService = game:GetService("TweenService")
-
-local function playSound(name, volume)
-    local snd = Instance.new("Sound")
-    snd.SoundId = HIT_SOUNDS[name] or HIT_SOUNDS.Ping
-    snd.Volume = math.clamp((volume or 100) / 100, 0, 2)
-    snd.Parent = game:GetService("SoundService")
-    snd:Play()
-    game:GetService("Debris"):AddItem(snd, 3)
-end
-
-local markLbl = Instance.new("TextLabel")   -- the hit marker lives in the same ScreenGui as the FOV circles
-markLbl.AnchorPoint = Vector2.new(0.5, 0.5)
-markLbl.Position = UDim2.fromScale(0.5, 0.5)
-markLbl.Size = UDim2.fromOffset(40, 40)
-markLbl.BackgroundTransparency = 1
-markLbl.Text = "X"
-markLbl.Font = Enum.Font.GothamBold
-markLbl.TextSize = 28
-markLbl.TextTransparency = 1
-markLbl.TextStrokeTransparency = 1
-markLbl.Parent = fovGui
-
-local function showMarker(kill)
-    markLbl.TextColor3 = kill and Color3.fromRGB(255, 60, 60) or Color3.new(1, 1, 1)
-    markLbl.TextTransparency = 0
-    markLbl.TextStrokeTransparency = 0.5
-    TweenService:Create(markLbl, TweenInfo.new(0.35), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
-end
-
-local function showDamage(char, dmg, kill)
-    local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
-    if not head then return end
-    local bb = Instance.new("BillboardGui")
-    bb.Size = UDim2.fromOffset(80, 24)
-    bb.StudsOffset = Vector3.new(math.random(-10, 10) / 10, 3.5, 0)
-    bb.AlwaysOnTop = true
-    bb.Adornee = head
-    local tl = Instance.new("TextLabel")
-    tl.Size = UDim2.fromScale(1, 1)
-    tl.BackgroundTransparency = 1
-    tl.Font = Enum.Font.GothamBold
-    tl.TextSize = 16
-    tl.TextColor3 = kill and Color3.fromRGB(255, 60, 60) or Color3.new(1, 1, 1)
-    tl.TextStrokeTransparency = 0
-    tl.Text = tostring(math.floor(dmg + 0.5))
-    tl.Parent = bb
-    bb.Parent = head
-    TweenService:Create(bb, TweenInfo.new(0.7), { StudsOffset = bb.StudsOffset + Vector3.new(0, 2, 0) }):Play()
-    TweenService:Create(tl, TweenInfo.new(0.7), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
-    game:GetService("Debris"):AddItem(bb, 0.8)
-end
-
-task.spawn(function()
-    while alive do
-        if S.hitSound or S.killSound or S.hitMarker or S.damageNumbers or S.killNotify then
-            local now = os.clock()
-            local tool = equippedTool()
-            if now < SIL.shotUntil + 0.5 or (tool and tool:GetAttribute("Local_IsShooting") == true) then
-                FB.lastShot = now
-            end
-            local since = now - FB.lastShot
-            local _, myHum = myParts()
-            if myHum and myHum.Health <= 0 then FB.streak = 0 end   -- the streak ends when you die
-
-            for _, plr in ipairs(Players:GetPlayers()) do
-                local char = plr ~= lp and plr.Character
-                local h = char and char:FindFirstChildOfClass("Humanoid")
-                if h then
-                    local prev = FB.hp[h]
-                    FB.hp[h] = h.Health
-                    if prev and h.Health < prev and since <= 1.5 then
-                        local kill = h.Health <= 0 and prev > 0
-                        local hit = since <= 0.6
-                        if kill or hit then
-                            if kill then
-                                FB.streak = FB.streak + 1
-                                if S.killSound then playSound(S.killSoundId, S.killVolume) end
-                                if S.killNotify then
-                                    notify("Kill: " .. plr.DisplayName .. (FB.streak > 1 and (" (streak x" .. FB.streak .. ")") or ""), "kill")
-                                end
-                            elseif S.hitSound and now - FB.lastSound > 0.08 then
-                                FB.lastSound = now
-                                playSound(S.hitSoundId, S.hitVolume)
-                            end
-                            if S.hitMarker then showMarker(kill) end
-                            if S.damageNumbers then showDamage(char, prev - h.Health, kill) end
-                        end
-                    end
-                end
-            end
-        end
-        task.wait(0.05)
-    end
-end)
 
 track(UIS.JumpRequest:Connect(function()
     if S.infjump then
@@ -2420,10 +2003,6 @@ env.__PL_CLEANUP = function()
     alive = false
     if S.autoSave then pcall(saveSettings) end   -- before the flags below are reset
     S.silent, S.aimbot, S.speed, S.jump, S.noclip, S.fullbright = false, false, false, false, false, false
-    S.fly, S.flyCar = false, false
-    S.hitSound, S.killSound, S.hitMarker, S.damageNumbers, S.killNotify = false, false, false, false, false
-    pcall(flyOff)
-    pcall(noclipRestore)
     pcall(applyAllTools, false)
     S.fireRate, S.rapidFire = false, false
     S.infAmmo, S.fastReload, S.noRecoil, S.forceAuto = false, false, false, false
@@ -2441,7 +2020,6 @@ env.__PL_CLEANUP = function()
     if hum then pcall(function() hum.WalkSpeed = 16 hum.JumpPower = 50 end) end
     pcall(menu.destroy)
     pcall(function() fovGui:Destroy() end)
-    pcall(function() if NOTIFY.gui then NOTIFY.gui:Destroy() end end)
     env.__PL_CLEANUP = nil
 end
 
