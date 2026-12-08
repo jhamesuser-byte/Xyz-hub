@@ -1029,6 +1029,9 @@ local function pickupParts(item)
 end
 
 local grabbing = false
+-- While Auto Get Gun is working (and 2 s after) the gun mods / Auto Reload do not scan the game's memory (getgc): a gun that is
+-- equipped for a moment during the grab made them scan, and that scan freezes the game for a few seconds (you stood still).
+local HOLD = { quiet = 0 }
 
 -- Hop budget (the "bypass"): a player that jumps around too often is what the server's anti-teleport check kicks, so the
 -- hops are limited to HOP_MAX in any HOP_WINDOW seconds; when the budget is used up the next hop simply waits for it.
@@ -1073,6 +1076,7 @@ local function grabGuns(which, quiet, onDone, dropHand)
     end
 
     grabbing = true
+    if dropHand then HOLD.quiet = math.huge end
     -- dropHand (Auto Get Gun): a gun that arrives while you hold nothing / something else must not stay in your hand.
     -- Only tools that were NOT yours before the grab are put away, so a gun you equip yourself is left alone.
     local before, prevTool, doneAt = ownedTools(), nil, nil
@@ -1198,6 +1202,7 @@ local function grabGuns(which, quiet, onDone, dropHand)
         if #missing > 0 then parts[#parts + 1] = "Not in this map: " .. table.concat(missing, ", ") end
         say(#parts > 0 and table.concat(parts, " | ") or "Nothing to grab")
         doneAt = os.clock()
+        if dropHand then HOLD.quiet = os.clock() + 2 end
         grabbing = false
         if onDone then pcall(onDone, #got) end
     end)
@@ -1717,6 +1722,7 @@ local function ammoState(tool)
 end
 
 local function infAmmoStep()
+    if os.clock() < HOLD.quiet then return end
     local char, hum = myParts()
     if not (char and hum and hum.Health > 0) then return end
     local tool = equippedTool()
@@ -1884,7 +1890,7 @@ task.spawn(function()
     while alive do
         local tool = equippedTool()
         local wanted = S.fireRate or S.rapidFire or S.forceAuto or S.fastReload or S.noRecoil or S.infAmmo
-        if tool and wanted and isGunTool(tool) then
+        if tool and wanted and isGunTool(tool) and os.clock() >= HOLD.quiet then
             if not GS.bound[tool] then
                 GS.bound[tool] = true
                 GS.stamp[tool] = 0
