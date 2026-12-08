@@ -88,7 +88,7 @@ end
 
 loadSettings()
 S.rapidFire = false   -- the Rapid Fire option was removed: an old saved "on" must not stay active
-S.topUp, S.autoReloadDelay = true, 0   -- Top Up and Reload Delay left the menu: fixed values, old saved ones are ignored
+S.topUp, S.autoReloadDelay = false, 0   -- Auto Reload only reloads when the magazine is EMPTY (a reload between shots made the gun stop firing); old saved values are ignored
 
 -- auto save: writes only when something changed
 task.spawn(function()
@@ -1552,7 +1552,10 @@ end))
 local INF = { tool = nil, pos = 0, last = nil, good = nil, firedAt = 0, emptyAt = nil, total = 0, warned = false,
     blind = false, fn = setmetatable({}, { __mode = "k" }), announced = nil,
     lastShot = 0, prevAmmo = nil, ammoAtTry = nil, wasReloading = false, reloadStart = nil, lastReload = nil }
-local INF_ORDER = { "game", "tap0", "tap1", "tap2", "cas", "guiSignal", "key", "guiTap", "activate" }
+-- Only methods that talk to the game's own code. The ones that send REAL input (the R key, mouse clicks / touches through
+-- VirtualInputManager, Tool:Activate) were removed: they cancelled your movement stick (you stopped running), pressed keys
+-- by themselves and interrupted shots.
+local INF_ORDER = { "game", "tap0", "tap1", "tap2", "cas", "guiSignal" }
 
 local function guiReloadButtons()
     local out = {}
@@ -1661,7 +1664,7 @@ end
 local function reloadFn(tool)
     local eq = tool:GetAttribute("EquipTime")
     local rec = INF.fn[tool]
-    if not rec or rec.eq ~= eq or (not rec.f and os.clock() - rec.at > 1) then
+    if not rec or rec.eq ~= eq or (not rec.f and os.clock() - rec.at > 4) then
         rec = { f = findReload(tool) or false, eq = eq, at = os.clock() }
         INF.fn[tool] = rec
     end
