@@ -48,6 +48,9 @@ local S = {
     autoReloadDelay = 0,   -- ms to wait after the magazine is empty before the automatic reload (0 = at once)
     -- movement
     speed = false, speedVal = 30, jump = false, jumpVal = 80, infjump = false, noclip = false,
+    fly = false, flySpeed = 60, carFly = false, carSpeed = 80,
+    -- hit sounds
+    hitSound = false, hitSoundName = "Bubble", hitVolume = 5,
     -- misc
     antiafk = true,
     -- gun pickup
@@ -115,6 +118,12 @@ local SINGLE = { Head = true, Torso = true }   -- these use the first part that 
 -- Miss spread is fixed (no slider anymore): a natural near-miss of about 3 studs at 80 studs of distance
 local MISS_SPREAD = 3
 local RT = { key = "Torso", ok = true, ang = 0, mag = 1, side = 1, drop = 0 }
+-- Hit sounds: HIT.shot = when you last fired / clicked (a drop in an enemy's health right after it counts as your hit)
+local HIT = { shot = 0, last = 0 }
+local HIT_SOUNDS = { Bubble = 6534947588, Bameware = 3124331820, Bell = 6534947240, Pick = 1347140027, Pop = 198598793,
+    Rust = 1255040462, Skeet = 5633695679, Neverlose = 6534948092, Minecraft = 4018616850 }
+local HIT_MENU = { "Bubble", "Bameware", "Bell", "Pick", "Pop", "Rust", "Skeet", "Neverlose", "Minecraft" }
+if not HIT_SOUNDS[S.hitSoundName] then S.hitSoundName = "Bubble" end
 -- Auto Shoot state: forceUntil = Silent Aim is forced on until then, part = current target, nextShot = earliest next shot
 -- (fallback methods only), held / pulse = fake inputs sent to the game's input handler, pressAt = when the hold started,
 -- nextRoll = next hit chance roll, equipAt = earliest next equip
@@ -320,6 +329,7 @@ end
 -- random body part are rolled once per shot.
 local function openWindow(force)
     local now = os.clock()
+    HIT.shot = now
     if force or now > SIL.shotUntil then
         RT.ok = math.random(1, 100) <= S.silentHit
         RT.key = ALL_KEYS[math.random(#ALL_KEYS)]
@@ -1242,6 +1252,7 @@ task.spawn(function()
 end)
 
 local ammoReport   -- defined with the Infinite Ammo loop
+local playHit      -- defined with the hit sound code (movement section)
 
 local UI = {
     { tab = "Aimbot", icon = "crosshair", sections = {
@@ -1286,6 +1297,11 @@ local UI = {
             { "toggle", "No Spread (no recoil field exists)", "noRecoil", function() applyMods() end },
             { "toggle", "Force Auto Fire", "forceAuto", function() applyMods() end },
         } },
+        { name = "Hit Sounds", items = {
+            { "toggle", "Hit Sound", "hitSound" },
+            { "drop", "Sound", "hitSoundName", HIT_MENU, function() if playHit then playHit(true) end end },
+            { "slider", "Volume", "hitVolume", 1, 10, 1 },
+        } },
         { name = "Fire Rate", items = {
             { "toggle", "Fire Rate Mod (gun config)", "fireRate", function(v) applyAllTools(v) end },
             { "slider", "Fire Delay (ms)", "fireDelay", 10, 500, 10, function()
@@ -1319,6 +1335,14 @@ local UI = {
                 if not v then local _, h = myParts() if h then h.JumpPower = 50 end end
             end },
             { "slider", "Jump Value", "jumpVal", 50, 200, 10 },
+        } },
+        { name = "Fly", items = {
+            { "toggle", "Fly", "fly" },
+            { "slider", "Fly Speed", "flySpeed", 10, 300, 10 },
+        } },
+        { name = "Fly Car", items = {
+            { "toggle", "Fly Car (sit in a car)", "carFly" },
+            { "slider", "Car Speed", "carSpeed", 10, 400, 10 },
         } },
         { name = "Other", items = {
             { "toggle", "Infinite Jump", "infjump" },
@@ -1970,23 +1994,200 @@ track(RunService.Heartbeat:Connect(function()
     end
 end))
 
-local wasNoclip = false
-track(RunService.Stepped:Connect(function()
+-- ------------------------------------------------------------
+-- Noclip. The part list is cached (refreshed 4x per second) and the collision is switched off on Stepped (right before the
+-- physics step), on Heartbeat and on RenderStepped, so a game script that turns CanCollide back on cannot win.
+-- ------------------------------------------------------------
+local NC = { parts = {}, at = 0, char = nil, was = false }
+local function ncApply()
     local char = lp.Character
     if not char then return end
     if S.noclip then
-        wasNoclip = true
-        for _, p in ipairs(char:GetDescendants()) do
-            if p:IsA("BasePart") then p.CanCollide = false end
+        NC.was = true
+        if NC.char ~= char or os.clock() - NC.at > 0.25 then
+            local list = {}
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then list[#list + 1] = p end
+            end
+            NC.parts, NC.char, NC.at = list, char, os.clock()
         end
-    elseif wasNoclip then
-        wasNoclip = false
+        for _, p in ipairs(NC.parts) do
+            if p.Parent and p.CanCollide then p.CanCollide = false end
+        end
+    elseif NC.was then
+        NC.was = false
         for _, n in ipairs({ "HumanoidRootPart", "Head", "Torso", "UpperTorso", "LowerTorso" }) do
             local p = char:FindFirstChild(n)
             if p and p:IsA("BasePart") then p.CanCollide = true end
         end
     end
+end
+track(RunService.Stepped:Connect(ncApply))
+track(RunService.Heartbeat:Connect(ncApply))
+track(RunService.RenderStepped:Connect(ncApply))
+
+-- ------------------------------------------------------------
+-- Fly / Fly Car. The direction comes from the joystick / WASD (Humanoid.MoveDirection, so it works on mobile too) relative
+-- to the camera: forward = where the camera looks (up and down included). Up = Space / the jump button, down = Shift / Ctrl
+-- (or look down while moving forward). Fly car: while sitting in a car, the throttle moves the car along its own front,
+-- steering turns it, Space / jump = up, Shift = down, and looking up/down while driving climbs/dives.
+-- BEST EFFORT, not verified in the game: the server may still correct a car or a player that moves too fast.
+-- ------------------------------------------------------------
+local FLY = { bv = nil, bg = nil, cbv = nil, cbg = nil, upUntil = 0, yaw = 0, base = CFrame.identity, seat = nil, ps = false }
+track(UIS.JumpRequest:Connect(function() FLY.upUntil = os.clock() + 0.3 end))
+
+local function flyKill(k)
+    local o = FLY[k]
+    if o then pcall(function() o:Destroy() end) FLY[k] = nil end
+end
+
+local function flyCleanup()
+    flyKill("bv") flyKill("bg") flyKill("cbv") flyKill("cbg")
+    FLY.seat = nil
+    if FLY.ps then
+        FLY.ps = false
+        local _, hum = myParts()
+        if hum then pcall(function() hum.PlatformStand = false end) end
+    end
+end
+
+local function flyVertical()
+    local v = 0
+    if UIS:IsKeyDown(Enum.KeyCode.Space) or os.clock() < FLY.upUntil then v = v + 1 end
+    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then v = v - 1 end
+    return v
+end
+
+local function flyBodies(parent, prefix)
+    local bv = Instance.new("BodyVelocity")
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.Parent = parent
+    local bg = Instance.new("BodyGyro")
+    bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+    bg.P, bg.D = 9e4, 1e3
+    bg.CFrame = parent.CFrame
+    bg.Parent = parent
+    FLY[prefix .. "v"], FLY[prefix .. "g"] = bv, bg
+    return bv, bg
+end
+
+local function flyStep(dt)
+    local char, hum, root = myParts()
+    local cam = workspace.CurrentCamera
+    if not (char and hum and root and cam) or hum.Health <= 0 then flyCleanup() return end
+    local cf = cam.CFrame
+    local flatLook = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+    flatLook = flatLook.Magnitude > 0.01 and flatLook.Unit or Vector3.new(0, 0, -1)
+    local flatRight = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+    flatRight = flatRight.Magnitude > 0.01 and flatRight.Unit or Vector3.new(1, 0, 0)
+    local mv = hum.MoveDirection
+    local seat = hum.SeatPart
+
+    -- character fly (never while sitting)
+    if S.fly and not seat then
+        if not (FLY.bv and FLY.bv.Parent == root) then
+            flyKill("bv") flyKill("bg")
+            flyBodies(root, "b")
+        end
+        FLY.ps = true
+        hum.PlatformStand = true
+        local dir = cf.LookVector * mv:Dot(flatLook) + cf.RightVector * mv:Dot(flatRight)
+        dir = dir + Vector3.yAxis * flyVertical()
+        if dir.Magnitude > 1 then dir = dir.Unit end
+        FLY.bv.Velocity = dir * S.flySpeed
+        FLY.bg.CFrame = CFrame.lookAt(root.Position, root.Position + flatLook)
+    else
+        if FLY.bv or FLY.bg then
+            flyKill("bv") flyKill("bg")
+        end
+        if FLY.ps then
+            FLY.ps = false
+            hum.PlatformStand = false
+        end
+    end
+
+    -- car fly (only while sitting in a car)
+    if S.carFly and seat then
+        local rp = seat.AssemblyRootPart or seat
+        if FLY.seat ~= seat or not (FLY.cbv and FLY.cbv.Parent == rp) then
+            flyKill("cbv") flyKill("cbg")
+            flyBodies(rp, "cb")
+            FLY.seat, FLY.yaw, FLY.base = seat, 0, rp.CFrame.Rotation
+        end
+        local thr, str, fwd = 0, 0, flatLook
+        if seat:IsA("VehicleSeat") then
+            thr, str = seat.ThrottleFloat, seat.SteerFloat
+            local f = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+            if f.Magnitude > 0.01 then fwd = f.Unit end
+        else
+            thr, str = mv:Dot(flatLook), mv:Dot(flatRight)
+        end
+        local dir = fwd * thr + Vector3.yAxis * (flyVertical() + cf.LookVector.Y * thr)
+        if dir.Magnitude > 1 then dir = dir.Unit end
+        FLY.cbv.Velocity = dir * S.carSpeed
+        FLY.yaw = FLY.yaw - str * 1.8 * dt
+        FLY.cbg.CFrame = CFrame.Angles(0, FLY.yaw, 0) * FLY.base
+    elseif FLY.cbv or FLY.cbg then
+        flyKill("cbv") flyKill("cbg")
+        FLY.seat = nil
+    end
+end
+
+local flyWarn = 0
+track(RunService.Heartbeat:Connect(function(dt)
+    if not (S.fly or S.carFly or FLY.bv or FLY.cbv or FLY.ps) then return end
+    local ok, err = pcall(flyStep, dt)
+    if not ok and os.clock() - flyWarn > 5 then
+        flyWarn = os.clock()
+        warn("[Prison Life Hub] Fly: " .. tostring(err))
+    end
 end))
+
+-- ------------------------------------------------------------
+-- Hit sounds. A drop in an enemy's health counts as YOUR hit when you fired / clicked a moment ago, when the gun is shooting
+-- or when Auto Shoot is holding the trigger. The sound is played locally. NOT verified: other players shooting the same
+-- enemy at the same moment can also trigger it, and a sound ID can be taken down by Roblox (pick another one in the menu).
+-- ------------------------------------------------------------
+playHit = function(preview)
+    local now = os.clock()
+    if not preview and now - HIT.last < 0.04 then return end
+    HIT.last = now
+    local snd = Instance.new("Sound")
+    snd.SoundId = "rbxassetid://" .. tostring(HIT_SOUNDS[S.hitSoundName] or HIT_SOUNDS.Bubble)
+    snd.Volume = S.hitVolume
+    snd.Parent = game:GetService("SoundService")
+    game:GetService("Debris"):AddItem(snd, 4)
+    snd:Play()
+end
+
+local function hitContext()
+    if os.clock() - HIT.shot < 0.7 then return true end
+    local tool = equippedTool()
+    if tool and tool:GetAttribute("Local_IsShooting") == true then return true end
+    if AUTO.held or AUTO.pulse then return true end
+    return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+end
+
+local function watchHitChar(char)
+    task.spawn(function()
+        local hum = char:WaitForChild("Humanoid", 10)
+        if not (hum and alive) then return end
+        local prev = hum.Health
+        track(hum.HealthChanged:Connect(function(h)
+            local drop = prev - h
+            prev = h
+            if drop >= 1 and S.hitSound and hitContext() then pcall(playHit) end
+        end))
+    end)
+end
+local function watchHitPlayer(plr)
+    if plr == lp then return end
+    if plr.Character then watchHitChar(plr.Character) end
+    track(plr.CharacterAdded:Connect(watchHitChar))
+end
+for _, plr in ipairs(Players:GetPlayers()) do watchHitPlayer(plr) end
+track(Players.PlayerAdded:Connect(watchHitPlayer))
 
 track(UIS.JumpRequest:Connect(function()
     if S.infjump then
@@ -2016,7 +2217,10 @@ env.__PL_CLEANUP = function()
     S.fireRate, S.rapidFire = false, false
     S.infAmmo, S.fastReload, S.noRecoil, S.forceAuto = false, false, false, false
     S.autoShoot, S.autoGun = false, false
+    S.fly, S.carFly, S.hitSound = false, false, false
     pcall(releaseInputs)
+    pcall(ncApply)
+    pcall(flyCleanup)
     pcall(applyMods)
     SIL.lock = false
     SIL.drive = false
