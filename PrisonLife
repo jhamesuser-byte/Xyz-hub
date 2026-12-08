@@ -1925,4 +1925,3 @@ end
 
 if S.silent or S.autoShoot then installHooks() end
 notify("Prison Life Hub v2 loaded (RightShift toggles the menu)")
-
