@@ -50,7 +50,7 @@ local S = {
     speed = false, speedVal = 30, jump = false, jumpVal = 80, infjump = false, noclip = false,
     fly = false, flySpeed = 60, carFly = false, carSpeed = 80,
     -- hit sounds
-    hitSound = false, hitSoundName = "Bubble", hitVolume = 5,
+    hitSound = false, hitSoundName = "Oof", hitVolume = 5,
     -- misc
     antiafk = true,
     -- gun pickup
@@ -120,10 +120,16 @@ local MISS_SPREAD = 3
 local RT = { key = "Torso", ok = true, ang = 0, mag = 1, side = 1, drop = 0 }
 -- Hit sounds: HIT.shot = when you last fired / clicked (a drop in an enemy's health right after it counts as your hit)
 local HIT = { shot = 0, last = 0 }
-local HIT_SOUNDS = { Bubble = 6534947588, Bameware = 3124331820, Bell = 6534947240, Pick = 1347140027, Pop = 198598793,
-    Rust = 1255040462, Skeet = 5633695679, Neverlose = 6534948092, Minecraft = 4018616850 }
-local HIT_MENU = { "Bubble", "Bameware", "Bell", "Pick", "Pop", "Rust", "Skeet", "Neverlose", "Minecraft" }
-if not HIT_SOUNDS[S.hitSoundName] then S.hitSoundName = "Bubble" end
+-- Built-in Roblox client sounds (rbxasset://), not catalog uploads: they ship with the client itself, so unlike
+-- the old rbxassetid:// presets (several of which Roblox had since taken down, which is why the old list sounded
+-- broken/silent) they can never be moderated or deleted.
+local HIT_SOUNDS = {
+    Oof = "rbxasset://sounds/uuhhh.mp3", Collide = "rbxasset://sounds/collide.wav",
+    Ping = "rbxasset://sounds/electronicpingshort.mp3", Hit = "rbxasset://sounds/hit.mp3",
+    Flashbulb = "rbxasset://sounds/flashbulb.mp3", Click = "rbxasset://sounds/button.mp3",
+}
+local HIT_MENU = { "Oof", "Collide", "Ping", "Hit", "Flashbulb", "Click" }
+if not HIT_SOUNDS[S.hitSoundName] then S.hitSoundName = "Oof" end
 -- Auto Shoot state: forceUntil = Silent Aim is forced on until then, part = current target, nextShot = earliest next shot
 -- (fallback methods only), held / pulse = fake inputs sent to the game's input handler, pressAt = when the hold started,
 -- nextRoll = next hit chance roll, equipAt = earliest next equip
@@ -1151,7 +1157,7 @@ local function grabGuns(which, quiet, onDone, dropHand)
             end
             if #near > 0 then
                 local t0 = os.clock()
-                while os.clock() - t0 < 0.3 do
+                while os.clock() - t0 < 0.15 do
                     local all = true
                     for _, e in ipairs(near) do
                         if not ownsByName(e.item.Name) then all = false break end
@@ -1187,9 +1193,9 @@ local function grabGuns(which, quiet, onDone, dropHand)
                     back = back or root0.CFrame
                     root0.CFrame = part.CFrame * CFrame.new(0, 2, 0)
                     root0.AssemblyLinearVelocity = Vector3.zero
-                    task.wait(0.05)   -- just long enough for the server to see the new position
+                    task.wait(0.03)   -- just long enough for the server to see the new position
                     ask(part)
-                    ok = waitOwn(e.item.Name, 0.35)
+                    ok = waitOwn(e.item.Name, 0.2)
                     if ok then HOP.needsNear[e.key] = true break end
                 end
                 if ok then got[#got + 1] = e.label else failed[#failed + 1] = e.label end
@@ -1253,6 +1259,164 @@ end)
 
 local ammoReport   -- defined with the Infinite Ammo loop
 local playHit      -- defined with the hit sound code (movement section)
+
+-- ------------------------------------------------------------
+-- Teleport: areas and cars. This game's actual landmark names and vehicle structure are not confirmed from
+-- here, so locations and cars are found by scanning the workspace for SpawnLocations / vehicle seats and by
+-- keyword matching, the same way Grab Gun above falls back to listing what it actually finds. "Refresh" rescans,
+-- for a map that was still loading, or a car that spawned later.
+-- ------------------------------------------------------------
+local AREA_KEYWORDS = { "police", "guard", "criminal", "inmate", "armory", "yard", "garage",
+    "cafeteria", "tunnel", "dorm", "office", "gym", "kitchen", "shop", "prison", "cell" }
+
+local function areaLabel(inst)
+    local p = inst
+    for _ = 1, 5 do
+        if not p then break end
+        local n = p.Name:lower()
+        for _, k in ipairs(AREA_KEYWORDS) do
+            if n:find(k, 1, true) then return p.Name end
+        end
+        p = p.Parent
+    end
+    return nil
+end
+
+local function findAreas()
+    local out, seen = {}, {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("SpawnLocation") then
+            local label = (d.Team and d.Team.Name) or areaLabel(d) or d.Name
+            if not seen[label] then
+                seen[label] = true
+                out[#out + 1] = { label = label, pos = d.Position + Vector3.new(0, 3, 0) }
+            end
+        elseif d:IsA("Model") or d:IsA("BasePart") then
+            local label = areaLabel(d)
+            if label and not seen[label] then
+                seen[label] = true
+                local ok, cf = pcall(function()
+                    if d:IsA("Model") then return d:GetPivot() end
+                    return d.CFrame
+                end)
+                if ok and cf then out[#out + 1] = { label = label, pos = cf.Position + Vector3.new(0, 5, 0) } end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.label:lower() < b.label:lower() end)
+    if #out == 0 then out[1] = { label = "(no areas found)", pos = nil } end
+    return out
+end
+
+local function areaByLabel(list, label)
+    for _, a in ipairs(list) do if a.label == label then return a end end
+    return nil
+end
+
+local AREAS = findAreas()
+S.areaPick = AREAS[1].label
+
+local function teleportTo(pos)
+    local _, hum, root = myParts()
+    if not (hum and root) or hum.Health <= 0 then notify("You are dead") return end
+    root.CFrame = CFrame.new(pos)
+    root.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- first area whose label contains the keyword (used for the Police Base / Criminal Base quick buttons)
+local function quickArea(keyword, friendly)
+    for _, a in ipairs(AREAS) do
+        if a.pos and a.label:lower():find(keyword, 1, true) then teleportTo(a.pos) return end
+    end
+    notify(friendly .. " not found on this map (try Select Area / Refresh Areas)")
+end
+
+local function findVehicles()
+    local out, seen = {}, {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("VehicleSeat") and not seen[d] then
+            seen[d] = true
+            local model = d:FindFirstAncestorWhichIsA("Model") or d
+            out[#out + 1] = { label = model.Name, seat = d, model = model }
+        end
+    end
+    table.sort(out, function(a, b) return a.label:lower() < b.label:lower() end)
+    if #out == 0 then out[1] = { label = "(no cars found)", seat = nil, model = nil } end
+    return out
+end
+
+local CARS = findVehicles()
+S.carPick = CARS[1].label
+
+local function carByLabel(label)
+    for _, c in ipairs(CARS) do if c.label == label then return c end end
+    return nil
+end
+
+local function nearestVehicle()
+    local _, _, root = myParts()
+    if not root then return nil end
+    local best, bd
+    for _, c in ipairs(CARS) do
+        if c.seat and c.seat.Parent then
+            local p = (c.seat.AssemblyRootPart or c.seat).Position
+            local d = (p - root.Position).Magnitude
+            if not bd or d < bd then best, bd = c, d end
+        end
+    end
+    return best
+end
+
+local function tpToCar(car)
+    if not (car and car.seat and car.seat.Parent) then notify("Car not found (try Refresh Cars)") return end
+    local _, hum, root = myParts()
+    if not (hum and root) or hum.Health <= 0 then notify("You are dead") return end
+    root.CFrame = car.seat.CFrame * CFrame.new(3, 2, 0)
+    root.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- moves the whole vehicle model (PivotTo keeps every part's relative position) to just in front of you and
+-- zeroes its velocity so it does not keep sliding from momentum it had before the move.
+-- NOT verified: a vehicle whose parts are anchored to the map, or a server that validates vehicle position, may refuse this.
+local function bringCar(car)
+    if not (car and car.model) then notify("Car not found (try Refresh Cars)") return end
+    local _, hum, root = myParts()
+    if not (hum and root) or hum.Health <= 0 then notify("You are dead") return end
+    local ok = pcall(function()
+        car.model:PivotTo(root.CFrame * CFrame.new(0, 2, -8))
+        local base = car.seat and (car.seat.AssemblyRootPart or car.seat)
+        if base then
+            base.AssemblyLinearVelocity = Vector3.zero
+            base.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+    if not ok then notify("Could not move that car (it may be anchored to the map)") end
+end
+
+-- teleports next to the car, then asks the seat to sit you (Seat:Sit is a plain Roblox call, not a game remote;
+-- NOT verified whether this game's server accepts a seat taken this way instead of by walking into it).
+local function enterCar(car)
+    if not (car and car.seat and car.seat.Parent) then notify("Car not found (try Refresh Cars)") return end
+    local _, hum = myParts()
+    if not hum or hum.Health <= 0 then notify("You are dead") return end
+    tpToCar(car)
+    task.wait(0.1)
+    if not pcall(function() car.seat:Sit(hum) end) then
+        notify("Could not sit in that car")
+    end
+end
+
+-- Slate's dropdown API is not documented, so a few common method names are tried to refresh its options in
+-- place; if none exists the list stays as it was when the menu opened (reopening the dropdown shows the new one).
+local function refreshDropdown(dd, names)
+    if not dd then return end
+    for _, m in ipairs({ "Refresh", "SetOptions", "UpdateOptions", "SetValues", "SetList" }) do
+        local fn = dd[m]
+        if type(fn) == "function" and pcall(fn, dd, names) then return end
+    end
+end
+
+local AREA_DD, CAR_DD   -- set when the Teleport tab is built
 
 local UI = {
     { tab = "Aimbot", icon = "crosshair", sections = {
@@ -1341,12 +1505,47 @@ local UI = {
             { "slider", "Fly Speed", "flySpeed", 10, 300, 10 },
         } },
         { name = "Fly Car", items = {
-            { "toggle", "Fly Car (sit in a car)", "carFly" },
-            { "slider", "Car Speed", "carSpeed", 10, 400, 10 },
         } },
         { name = "Other", items = {
             { "toggle", "Infinite Jump", "infjump" },
             { "toggle", "Noclip", "noclip" },
+        } },
+    } },
+    { tab = "Teleport", icon = "map-pin", sections = {
+        { name = "Areas", items = {
+            { "areas", "Select Area", function(label) S.areaPick = label end },
+            { "button", "Teleport to Selected Area", function()
+                local a = areaByLabel(AREAS, S.areaPick)
+                if a and a.pos then teleportTo(a.pos) else notify("Area not found (try Refresh Areas)") end
+            end },
+            { "button", "Police Base", function() quickArea("police", "Police Base") end },
+            { "button", "Criminal Base", function() quickArea("criminal", "Criminal Base") end },
+            { "button", "Refresh Areas", function()
+                AREAS = findAreas()
+                local names = {}
+                for _, a in ipairs(AREAS) do names[#names + 1] = a.label end
+                refreshDropdown(AREA_DD, names)
+                if not areaByLabel(AREAS, S.areaPick) then S.areaPick = AREAS[1].label end
+                notify(#AREAS .. " area(s) found")
+            end },
+        } },
+        { name = "Car", items = {
+            { "cars", "Select Car", function(label) S.carPick = label end },
+            { "button", "Teleport to Selected Car", function() tpToCar(carByLabel(S.carPick)) end },
+            { "button", "Bring Selected Car to Me", function() bringCar(carByLabel(S.carPick)) end },
+            { "button", "Enter Selected Car", function() enterCar(carByLabel(S.carPick)) end },
+            { "button", "Teleport to Nearest Car", function() tpToCar(nearestVehicle()) end },
+            { "button", "Bring Nearest Car to Me", function() bringCar(nearestVehicle()) end },
+            { "button", "Refresh Cars", function()
+                CARS = findVehicles()
+                local names = {}
+                for _, c in ipairs(CARS) do names[#names + 1] = c.label end
+                refreshDropdown(CAR_DD, names)
+                if not carByLabel(S.carPick) then S.carPick = CARS[1].label end
+                notify(#CARS .. " car(s) found")
+            end },
+            { "toggle", "Fly Car (sit in a car)", "carFly" },
+            { "slider", "Car Speed", "carSpeed", 10, 400, 10 },
         } },
     } },
     { tab = "Prison", icon = "lock", sections = {
@@ -1438,6 +1637,16 @@ local function buildSlate()
                                     S[key] = v
                                     if cb then pcall(cb, v) end
                                 end })
+                            elseif kind == "areas" then
+                                local names = {}
+                                for _, a in ipairs(AREAS) do names[#names + 1] = a.label end
+                                AREA_DD = section:Dropdown({ Name = it[2], Options = names, Default = S.areaPick,
+                                    Callback = function(v) pcall(it[3], v) end })
+                            elseif kind == "cars" then
+                                local names = {}
+                                for _, c in ipairs(CARS) do names[#names + 1] = c.label end
+                                CAR_DD = section:Dropdown({ Name = it[2], Options = names, Default = S.carPick,
+                                    Callback = function(v) pcall(it[3], v) end })
                             elseif kind == "button" then
                                 local cb = it[3]
                                 section:Button({ Name = it[2], Callback = function() pcall(cb) end })
@@ -2154,7 +2363,7 @@ playHit = function(preview)
     if not preview and now - HIT.last < 0.04 then return end
     HIT.last = now
     local snd = Instance.new("Sound")
-    snd.SoundId = "rbxassetid://" .. tostring(HIT_SOUNDS[S.hitSoundName] or HIT_SOUNDS.Bubble)
+    snd.SoundId = HIT_SOUNDS[S.hitSoundName] or HIT_SOUNDS.Oof
     snd.Volume = S.hitVolume
     snd.Parent = game:GetService("SoundService")
     game:GetService("Debris"):AddItem(snd, 4)
