@@ -1,3 +1,8 @@
+
+Xyz-Loader
+
+
+
 local SLATE_URL = "https://raw.githubusercontent.com/PulseZax/Slate/refs/heads/main/.lua"
 
 local Players      = game:GetService("Players")
@@ -25,9 +30,9 @@ local S = {
     -- aimbot
     aimbot = false, aimAlways = false, aimFov = 150, aimSmooth = 35, aimPart = "Head", showFov = true,
     -- silent aim
-    silent = false, silentFov = 200, silentPart = "Head", silentHit = 100, silentMiss = 3, silentShowFov = false,
+    silent = false, silentFov = 200, silentPart = "Head", silentHit = 100, silentShowFov = false,
     -- auto shoot
-    autoShoot = false, autoShootMode = "Game Input", autoTarget = "Criminals", autoEquip = true, autoFov = 500,
+    autoShoot = false,
     -- fire rate
     fireRate = false, fireDelay = 100, rapidFire = false,
     -- gun mods
@@ -38,7 +43,8 @@ local S = {
     -- misc
     antiafk = true,
     -- gun pickup
-    gunPick = "All guns", autoGun = false, gunNoTp = true,   -- gunNoTp: never move the character to an item
+    gunPick = "M4A1",                       -- Get Gun (button)
+    autoGun = false, autoGun1 = "M4A1", autoGun2 = "None",   -- Auto Get Gun: up to 2 guns ("None" = empty slot)
     -- settings file
     autoSave = true,
 }
@@ -73,6 +79,8 @@ local function loadSettings()
 end
 
 loadSettings()
+S.rapidFire = false   -- the Rapid Fire option was removed: an old saved "on" must not stay active
+S.topUp, S.autoReloadDelay = true, 0   -- Top Up and Reload Delay left the menu: fixed values, old saved ones are ignored
 
 -- auto save: writes only when something changed
 task.spawn(function()
@@ -96,6 +104,8 @@ local SINGLE = { Head = true, Torso = true }   -- these use the first part that 
 
 -- Per-shot state of the silent aim: RT.key = body part group rolled for "Random", RT.ok = hit chance roll,
 -- RT.side / RT.mag / RT.drop = which side, how far and how low the near-miss lands when the hit chance roll fails
+-- Miss spread is fixed (no slider anymore): a natural near-miss of about 3 studs at 80 studs of distance
+local MISS_SPREAD = 3
 local RT = { key = "Torso", ok = true, ang = 0, mag = 1, side = 1, drop = 0 }
 -- Auto Shoot state: forceUntil = Silent Aim is forced on until then, part = current target, nextShot = earliest next shot
 -- (fallback methods only), held / pulse = fake inputs sent to the game's input handler, pressAt = when the hold started,
@@ -141,18 +151,9 @@ end
 -- ------------------------------------------------------------
 -- Helpers
 -- ------------------------------------------------------------
--- Same notification style as Vortex Hub: Slate toast, Info tone, 3 s. Falls back to the Roblox one before Slate is loaded.
-local NOTIFY_TITLE = "Vortex Hub"
-local SlateRef
 local function notify(msg)
-    if SlateRef then
-        local ok = pcall(function()
-            SlateRef:Notify({ Title = NOTIFY_TITLE, Description = tostring(msg), Duration = 3, Tone = "Info" })
-        end)
-        if ok then return end
-    end
     pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification", { Title = NOTIFY_TITLE, Text = tostring(msg), Duration = 3 })
+        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Prison Life Hub", Text = tostring(msg), Duration = 3 })
     end)
 end
 
@@ -228,8 +229,38 @@ local function isTarget(plr, modeOverride)
 end
 
 local function autoMode()
-    if S.autoTarget == "Same as Targeting" then return nil end
-    return S.autoTarget
+    return "Auto"   -- fixed on Auto: Guards shoot Inmates/Criminals, everyone else shoots Guards
+end
+
+-- Spawn shield (the blue bubble you get when you respawn). It is normally a ForceField in the character, but it is also looked
+-- for by name in the character, its Humanoid, Head and root part, and as an attribute, in case the game uses its own shield.
+-- A shielded player is never a target (no Auto Shoot, no Silent Aim redirect, no Aimbot).
+local SHIELD_WORDS = { "forcefield", "shield", "spawnprotect", "protect", "invincib", "godmode" }
+local function isShielded(char)
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and (hum.Health == math.huge or hum.MaxHealth == math.huge) then return true end
+    local holders = { char, hum, char:FindFirstChild("HumanoidRootPart"), char:FindFirstChild("Head") }
+    for _, holder in pairs(holders) do
+        if holder then
+            for _, c in ipairs(holder:GetChildren()) do
+                if c:IsA("ForceField") then return true end
+                local n = c.Name:lower()
+                for _, w in ipairs(SHIELD_WORDS) do
+                    if n:find(w, 1, true) then return true end
+                end
+            end
+            for k, v in pairs(holder:GetAttributes()) do
+                if v == true then
+                    local n = tostring(k):lower()
+                    for _, w in ipairs(SHIELD_WORDS) do
+                        if n:find(w, 1, true) then return true end
+                    end
+                end
+            end
+        end
+    end
+    return false
 end
 
 -- closest-to-crosshair target inside the FOV circle (modeOverride = who counts as a target, nil = the Targeting setting)
@@ -244,7 +275,7 @@ local function pickTarget(fov, partKey, modeOverride)
         if plr ~= lp and isTarget(plr, modeOverride) then
             local char = plr.Character
             local h = char and char:FindFirstChildOfClass("Humanoid")
-            if char and h and h.Health > 0 and not char:FindFirstChildOfClass("ForceField") then
+            if char and h and h.Health > 0 and not isShielded(char) then
                 for _, part in ipairs(candidates(char, partKey)) do
                     local sp, on = cam:WorldToViewportPoint(part.Position)
                     if on and sp.Z > 0 then
@@ -379,7 +410,7 @@ local function computeSilent()
     if force and AUTO.part and AUTO.part.Parent then
         -- Auto Shoot already picked its target (Criminals by default): the redirect goes to that one
         local h = AUTO.part.Parent:FindFirstChildOfClass("Humanoid")
-        if h and h.Health > 0 then part = AUTO.part end
+        if h and h.Health > 0 and not isShielded(AUTO.part.Parent) then part = AUTO.part end
     else
         part = pickTarget(S.silentFov, S.silentPart)
     end
@@ -406,7 +437,7 @@ local function computeSilent()
                 if right.Magnitude < 0.01 then right = dir:Cross(Vector3.xAxis) end
                 right = right.Unit
                 local up = right:Cross(dir)
-                local spread = S.silentMiss * math.clamp(dist / 80, 0.35, 1.6) * RT.mag
+                local spread = MISS_SPREAD * math.clamp(dist / 80, 0.35, 1.6) * RT.mag
                 local side = (1.3 + spread) * RT.side            -- 1.3 studs = half the body: it passes beside it
                 local low = -RT.drop * spread * 0.35             -- never up, a little low
                 local vel = part.AssemblyLinearVelocity
@@ -553,7 +584,6 @@ local function makeCircle(color)
 end
 local circAim = makeCircle(Color3.fromRGB(255, 255, 255))
 local circSil = makeCircle(Color3.fromRGB(190, 120, 255))
-local circAuto = makeCircle(Color3.fromRGB(255, 120, 120))
 
 -- ------------------------------------------------------------
 -- Gun mods + fire rate. Structure confirmed with the Gun Inspector report taken in the game:
@@ -849,8 +879,25 @@ end
 local GUN_ORDER = { "M9", "Remington 870", "AK-47", "MP5", "M4A1", "M700", "FAL", "Revolver" }
 local GUN_KEY = {}
 for _, n in ipairs(GUN_ORDER) do GUN_KEY[n:lower()] = n end
-local GUN_MENU = { "All guns" }
+local GUN_MENU = {}
 for _, n in ipairs(GUN_ORDER) do GUN_MENU[#GUN_MENU + 1] = n end
+-- one gun at a time: an old saved "All guns" is replaced by a real gun
+if not GUN_KEY[tostring(S.gunPick):lower()] then S.gunPick = "M4A1" end
+-- Auto Get Gun has its own selection (up to 2 guns, "None" = empty)
+local AUTO_MENU = { "None" }
+for _, n in ipairs(GUN_ORDER) do AUTO_MENU[#AUTO_MENU + 1] = n end
+if S.autoGun1 ~= "None" and not GUN_KEY[tostring(S.autoGun1):lower()] then S.autoGun1 = "M4A1" end
+if S.autoGun2 ~= "None" and not GUN_KEY[tostring(S.autoGun2):lower()] then S.autoGun2 = "None" end
+
+-- names (lowercase set) of the guns chosen for Auto Get Gun
+local function autoWantedSet()
+    local set, n = {}, 0
+    for _, g in ipairs({ S.autoGun1, S.autoGun2 }) do
+        local k = tostring(g):lower()
+        if GUN_KEY[k] and not set[k] then set[k] = true n = n + 1 end
+    end
+    return set, n
+end
 
 local function ownedTools()
     local set = {}
@@ -887,48 +934,29 @@ local function pickupParts(item)
 end
 
 local grabbing = false
--- GRAB.mode: nil = not learned yet, "stand" = the server takes the pickup from where you stand (no hop needed),
--- "hop" = the server wants you at the item. Learned on the first grab, kept for the session.
--- GRAB.budget = longest time (s) one trip may keep the character away from its spot; GRAB.radius = items closer than
--- this to each other are taken from a single hop.
-local GRAB = { mode = nil, budget = 0.30, radius = 40 }
 
-local function netPing()
-    local ok, p = pcall(function() return lp:GetNetworkPing() end)
-    return (ok and type(p) == "number") and p or 0.1
-end
-
--- which part of an item to ask for: trip 1 = ITEMPICKUP, later trips rotate to the next part
-local function partFor(e, trip)
-    return e.parts[math.min(trip, #e.parts)]
-end
-
--- one hop serves every item of a group
-local function groupByDistance(list)
-    local out, used = {}, {}
-    for i, e in ipairs(list) do
-        if not used[e] then
-            used[e] = true
-            local g, p = { e }, e.parts[1].Position
-            for j = i + 1, #list do
-                local o = list[j]
-                if not used[o] and (o.parts[1].Position - p).Magnitude < GRAB.radius then
-                    used[o] = true
-                    g[#g + 1] = o
-                end
-            end
-            out[#out + 1] = g
-        end
+-- Hop budget (the "bypass"): a player that jumps around too often is what the server's anti-teleport check kicks, so the
+-- hops are limited to HOP_MAX in any HOP_WINDOW seconds; when the budget is used up the next hop simply waits for it.
+-- Everything else is made to need FEWER and SHORTER hops: all guns are first asked for at once from where you stand,
+-- the guns the server only gives up close are remembered (no wasted first try next time), the hops go nearest-first in one
+-- trip, each hop stays on the spot only ~0.05 s, and you are put back at the end. NOT verified: the real kick rule of the
+-- game; the limits below are a safe guess, so if you still get kicked lower HOP_MAX.
+local HOP_MAX, HOP_WINDOW = 4, 8
+local HOP = { stamps = {}, needsNear = {} }
+local function hopAllowed()
+    local now = os.clock()
+    local keep = {}
+    for _, t in ipairs(HOP.stamps) do
+        if now - t < HOP_WINDOW then keep[#keep + 1] = t end
     end
-    return out
+    HOP.stamps = keep
+    return #keep < HOP_MAX
 end
 
 -- which = gun name or "All guns"; quiet = no notifications (Auto Get Gun); onDone(gotCount) is called at the end.
--- 1) one pickup request per gun from where you stand, one frame apart, no movement (skipped once the server is known to
---    check the distance);
--- 2) refused guns: you hop to the item, ask for every gun of that spot at once, and are put back. A trip keeps you away
---    GRAB.budget seconds at most; what does not fit waits for the next trip (1 s later, max 3 trips).
-local function grabGuns(which, quiet, onDone)
+-- 1) every wanted gun is asked for at once from where you stand (works if the server does not check the distance);
+-- 2) the ones refused are taken by hopping onto them, nearest first, and you are put back exactly where you were.
+local function grabGuns(which, quiet, onDone, dropHand)
     local function say(msg) if not quiet then notify(msg) end end
     if grabbing then say("Already grabbing guns...") return end
     local remotes = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
@@ -941,16 +969,36 @@ local function grabGuns(which, quiet, onDone)
     if not (hum0 and root0) or hum0.Health <= 0 then say("You are dead") return end
 
     local wanted = {}
-    if which and which ~= "All guns" then
+    if type(which) == "table" then
+        for _, n in ipairs(which) do wanted[tostring(n):lower()] = true end
+    elseif which and which ~= "All guns" then
         wanted[which:lower()] = true
     else
         for k in pairs(GUN_KEY) do wanted[k] = true end
     end
 
     grabbing = true
+    -- dropHand (Auto Get Gun): a gun that arrives while you hold nothing / something else must not stay in your hand.
+    -- Only tools that were NOT yours before the grab are put away, so a gun you equip yourself is left alone.
+    local before, prevTool, doneAt = ownedTools(), nil, nil
+    do local c0 = lp.Character prevTool = c0 and c0:FindFirstChildOfClass("Tool") end
+    if dropHand then
+        task.spawn(function()
+            while alive and not (doneAt and os.clock() - doneAt > 1) do
+                local ch, hm = myParts()
+                local held = ch and ch:FindFirstChildOfClass("Tool")
+                if hm and hm.Health > 0 and held and not before[held] then
+                    pcall(function() hm:UnequipTools() end)
+                    local bp = lp:FindFirstChildOfClass("Backpack")
+                    if prevTool and bp and prevTool.Parent == bp then pcall(function() hm:EquipTool(prevTool) end) end
+                end
+                task.wait(0.05)
+            end
+        end)
+    end
     task.spawn(function()
         local got, had, failed, seen = {}, {}, {}, {}
-        local todo = {}
+        local back   -- where you were, set the first time the character has to move to an item
         -- still the same living character: dying or respawning in the middle must stop the hopping
         local function living()
             local _, h, r = myParts()
@@ -960,20 +1008,17 @@ local function grabGuns(which, quiet, onDone)
             -- InvokeServer yields until the server answers: own thread, so a slow answer cannot block this loop
             task.spawn(function() pcall(function() remote:InvokeServer(part) end) end)
         end
-        -- marks the guns that arrived, returns the ones still missing
-        local function refresh()
-            local names = {}
-            for t in pairs(ownedTools()) do names[t.Name:lower()] = true end
-            local left = {}
-            for _, e in ipairs(todo) do
-                if not e.done then
-                    if names[e.item.Name:lower()] then e.done = true else left[#left + 1] = e end
-                end
+        local function waitOwn(name, timeout)
+            local t0 = os.clock()
+            while os.clock() - t0 < timeout do
+                if ownsByName(name) then return true end
+                task.wait()
             end
-            return left
+            return ownsByName(name)
         end
 
         pcall(function()
+            local todo = {}
             for _, item in ipairs(giver:GetChildren()) do
                 local key = item.Name:lower()
                 if wanted[key] then
@@ -982,85 +1027,71 @@ local function grabGuns(which, quiet, onDone)
                     if ownsByName(item.Name) then
                         had[#had + 1] = label
                     else
-                        todo[#todo + 1] = { item = item, label = label, parts = pickupParts(item) }
+                        todo[#todo + 1] = { item = item, key = key, label = label, parts = pickupParts(item) }
                     end
                 end
             end
 
-            local left = refresh()
-
-            -- 1) from where you stand
-            if #left > 0 and (GRAB.mode ~= "hop" or S.gunNoTp) then
-                local asked = 0
-                for _, e in ipairs(left) do
-                    if e.parts[1] then
-                        ask(e.parts[1])
-                        asked = asked + 1
-                        task.wait()   -- one frame between requests: no burst on the remote
-                    end
-                end
-                local t0, limit = os.clock(), math.max(0.25, netPing() * 2 + 0.1)
-                repeat task.wait() left = refresh() until #left == 0 or os.clock() - t0 > limit
-                if asked > 0 then
-                    GRAB.mode = (asked - #left > 0) and "stand" or "hop"
+            -- 1) all at once, from where you stand (skipped for guns already known to need a hop)
+            local near = {}
+            for _, e in ipairs(todo) do
+                if not HOP.needsNear[e.key] and e.parts[1] then
+                    ask(e.parts[1])
+                    near[#near + 1] = e
                 end
             end
-
-            -- 2) hop trips
-            if GRAB.mode == "hop" and not S.gunNoTp then
-                for trip = 1, 3 do
-                    left = refresh()
-                    local movable = {}
-                    for _, e in ipairs(left) do
-                        if e.parts[1] and e.parts[1].Parent then movable[#movable + 1] = e end
+            if #near > 0 then
+                local t0 = os.clock()
+                while os.clock() - t0 < 0.3 do
+                    local all = true
+                    for _, e in ipairs(near) do
+                        if not ownsByName(e.item.Name) then all = false break end
                     end
-                    if #movable == 0 or not living() then break end
-                    if trip > 1 then
-                        task.wait(1)
-                        if not living() then break end
-                    end
-                    local home = root0.CFrame
-                    table.sort(movable, function(a, b)
-                        return (a.parts[1].Position - home.Position).Magnitude < (b.parts[1].Position - home.Position).Magnitude
-                    end)
-                    local ping = netPing()
-                    local w = math.clamp(ping + 0.02, 0.04, 0.10)        -- server has to see the new position
-                    local settle = math.clamp(ping * 0.6 + 0.02, 0.04, 0.08)   -- time for the request to reach the server before leaving
-                    local tripStart
-                    for _, g in ipairs(groupByDistance(movable)) do
-                        local anchor = partFor(g[1], trip)
-                        if not living() or not (anchor and anchor.Parent) then break end
-                        if tripStart and os.clock() - tripStart + w + settle > GRAB.budget then break end
-                        tripStart = tripStart or os.clock()
-                        root0.CFrame = anchor.CFrame * CFrame.new(0, 2, 0)
-                        root0.AssemblyLinearVelocity = Vector3.zero
-                        task.wait(w)
-                        for _, e in ipairs(g) do
-                            local p = partFor(e, trip)
-                            if p and p.Parent then ask(p) end
-                        end
-                        local t0 = os.clock()
-                        local function groupDone()
-                            refresh()
-                            for _, e in ipairs(g) do
-                                if not e.done then return false end
-                            end
-                            return true
-                        end
-                        repeat task.wait() until groupDone() or os.clock() - t0 > settle
-                    end
-                    if tripStart and living() then   -- back to where you were (only while still alive)
-                        root0.CFrame = home
-                        root0.AssemblyLinearVelocity = Vector3.zero
-                    end
+                    if all then break end
+                    task.wait()
                 end
+            end
+            local rest = {}
+            for _, e in ipairs(todo) do
+                if ownsByName(e.item.Name) then got[#got + 1] = e.label else rest[#rest + 1] = e end
+            end
+
+            -- 2) hop to the refused ones, nearest first
+            local from = root0.Position
+            local function dist(e)
+                local p = e.parts[1]
+                return p and (p.Position - from).Magnitude or math.huge
+            end
+            table.sort(rest, function(x, y) return dist(x) < dist(y) end)
+            for _, e in ipairs(rest) do
+                local ok = false
+                for i = 1, math.min(#e.parts, 3) do
+                    local part = e.parts[i]
+                    if not living() or not part.Parent then break end
+                    local waited = 0
+                    while not hopAllowed() and waited < 10 and living() do
+                        task.wait(0.1)
+                        waited = waited + 0.1
+                    end
+                    if not living() then break end
+                    HOP.stamps[#HOP.stamps + 1] = os.clock()
+                    back = back or root0.CFrame
+                    root0.CFrame = part.CFrame * CFrame.new(0, 2, 0)
+                    root0.AssemblyLinearVelocity = Vector3.zero
+                    task.wait(0.05)   -- just long enough for the server to see the new position
+                    ask(part)
+                    ok = waitOwn(e.item.Name, 0.35)
+                    if ok then HOP.needsNear[e.key] = true break end
+                end
+                if ok then got[#got + 1] = e.label else failed[#failed + 1] = e.label end
             end
         end)
-
-        refresh()
-        for _, e in ipairs(todo) do
-            if e.done then got[#got + 1] = e.label else failed[#failed + 1] = e.label end
+        if back and living() then   -- back to where you were (only while still alive)
+            HOP.stamps[#HOP.stamps + 1] = os.clock()
+            root0.CFrame = back
+            root0.AssemblyLinearVelocity = Vector3.zero
         end
+
         local missing = {}
         for k in pairs(wanted) do
             if not seen[k] then missing[#missing + 1] = GUN_KEY[k] or k end
@@ -1068,16 +1099,17 @@ local function grabGuns(which, quiet, onDone)
         local parts = {}
         if #got > 0 then parts[#parts + 1] = "Got: " .. table.concat(got, ", ") end
         if #had > 0 then parts[#parts + 1] = "Already had: " .. table.concat(had, ", ") end
-        if #failed > 0 then parts[#parts + 1] = "Could not take: " .. table.concat(failed, ", ") ..
-            ((S.gunNoTp and GRAB.mode == "hop") and " (server wants you close; No teleport is on)" or "") end
+        if #failed > 0 then parts[#parts + 1] = "Could not take: " .. table.concat(failed, ", ") end
         if #missing > 0 then parts[#parts + 1] = "Not in this map: " .. table.concat(missing, ", ") end
         say(#parts > 0 and table.concat(parts, " | ") or "Nothing to grab")
+        doneAt = os.clock()
         grabbing = false
         if onDone then pcall(onDone, #got) end
     end)
 end
 
--- Auto Get Gun: every few seconds, when a wanted gun of the map is not in your hands or backpack, it is taken
+-- Auto Get Gun: every few seconds, when one of the (up to 2) chosen guns is not in your hands or backpack, it is taken
+-- and put away again (it never stays in your hand)
 -- (also after every respawn, when the guns are gone). A failed round waits 20 s before the next one.
 task.spawn(function()
     local nextTry = 0
@@ -1086,18 +1118,20 @@ task.spawn(function()
             local _, hum, root = myParts()
             local giver = workspace:FindFirstChild("Prison_ITEMS")
             giver = giver and giver:FindFirstChild("giver")
-            if hum and root and hum.Health > 0 and giver then
+            local wantedSet, wantedN = autoWantedSet()
+            if hum and root and hum.Health > 0 and giver and wantedN > 0 then
                 local missing = false
                 for _, item in ipairs(giver:GetChildren()) do
                     local k = item.Name:lower()
-                    local isWanted = (S.gunPick == "All guns" and GUN_KEY[k]) or (S.gunPick ~= "All guns" and k == S.gunPick:lower())
-                    if isWanted and not ownsByName(item.Name) then missing = true break end
+                    if wantedSet[k] and not ownsByName(item.Name) then missing = true break end
                 end
                 if missing then
                     nextTry = os.clock() + 20
-                    grabGuns(S.gunPick, true, function(n)
+                    local list = {}
+                    for k in pairs(wantedSet) do list[#list + 1] = k end
+                    grabGuns(list, true, function(n)
                         if n > 0 then nextTry = os.clock() + 3 end
-                    end)
+                    end, true)
                 else
                     nextTry = os.clock() + 2
                 end
@@ -1134,40 +1168,29 @@ local UI = {
             end },
             { "drop", "Target Part", "silentPart", { "Head", "Torso", "Arms", "Legs", "Random", "Closest to Crosshair" } },
             { "slider", "FOV", "silentFov", 20, 600, 10 },
-            { "toggle", "Show FOV (also Auto Shoot)", "silentShowFov" },
+            { "toggle", "Show FOV", "silentShowFov" },
+        } },
+        { name = "Auto Shoot", items = {
+            { "toggle", "Auto Shoot", "autoShoot", function(v) if v then installHooks() end end },
         } },
         { name = "Accuracy", items = {
             { "slider", "Hit Chance (%)", "silentHit", 1, 100, 1 },
-            { "slider", "Miss Spread (studs)", "silentMiss", 1, 15, 1 },
         } },
     } },
-    { tab = "Shooting", icon = "zap", sections = {
-        { name = "Auto Shoot", items = {
-            { "toggle", "Auto Shoot", "autoShoot", function(v) if v then installHooks() end end },
-            { "toggle", "Auto Equip Gun (none / Taser in hand)", "autoEquip" },
-            { "drop", "Auto Targets", "autoTarget", { "Criminals", "Inmates", "Inmates + Criminals", "Guards", "Everyone", "Same as Targeting" } },
-            { "slider", "Auto Shoot FOV", "autoFov", 50, 1500, 10 },
-            { "drop", "Shot Method", "autoShootMode", { "Game Input", "Tool Activate", "Mouse Click" } },
+    { tab = "Gun Mods", icon = "crosshair", sections = {
+        { name = "Ammo", items = {
+            { "toggle", "Auto Reload", "infAmmo", function() applyMods() end },
+            { "toggle", "Rapid Reload", "fastReload", function() applyMods() end },
+        } },
+        { name = "Weapon", items = {
+            { "toggle", "No Spread (no recoil field exists)", "noRecoil", function() applyMods() end },
+            { "toggle", "Force Auto Fire", "forceAuto", function() applyMods() end },
         } },
         { name = "Fire Rate", items = {
             { "toggle", "Fire Rate Mod (gun config)", "fireRate", function(v) applyAllTools(v) end },
             { "slider", "Fire Delay (ms)", "fireDelay", 10, 500, 10, function()
                 if S.fireRate then applyAllTools(true) end
             end },
-            { "toggle", "Rapid Fire (Auto Fire + Fire Delay)", "rapidFire" },
-        } },
-    } },
-    { tab = "Gun Mods", icon = "crosshair", sections = {
-        { name = "Ammo", items = {
-            { "toggle", "Infinite Ammo", "infAmmo", function() applyMods() end },
-            { "toggle", "Top Up When Idle (reload between fights)", "topUp" },
-            { "slider", "Reload Delay (ms)", "autoReloadDelay", 0, 2000, 50 },
-            { "toggle", "Fast Reload", "fastReload", function() applyMods() end },
-            { "button", "Copy Ammo Report", function() if ammoReport then ammoReport() end end },
-        } },
-        { name = "Weapon", items = {
-            { "toggle", "No Spread (no recoil field exists)", "noRecoil", function() applyMods() end },
-            { "toggle", "Force Auto Fire", "forceAuto", function() applyMods() end },
         } },
     } },
     { tab = "Visuals", icon = "eye", sections = {
@@ -1203,14 +1226,14 @@ local UI = {
         } },
     } },
     { tab = "Prison", icon = "lock", sections = {
-        { name = "Guns", items = {
+        { name = "Get Gun", items = {
             { "drop", "Gun", "gunPick", GUN_MENU },
-            { "button", "Grab Selected Gun", function() grabGuns(S.gunPick) end },
-            { "button", "Grab All Guns", function() grabGuns("All guns") end },
+            { "button", "Get Gun", function() grabGuns(S.gunPick) end },
         } },
-        { name = "Auto", items = {
+        { name = "Auto Get Gun", items = {
             { "toggle", "Auto Get Gun (from anywhere)", "autoGun" },
-            { "toggle", "No teleport (never hop to the item)", "gunNoTp" },
+            { "drop", "Auto Gun 1", "autoGun1", AUTO_MENU },
+            { "drop", "Auto Gun 2", "autoGun2", AUTO_MENU },
         } },
     } },
     { tab = "Settings", icon = "settings", sections = {
@@ -1246,7 +1269,6 @@ local function buildSlate()
     local okL, Slate = pcall(fn)
     if not okL or not Slate then return nil, "loading Slate: " .. tostring(Slate) end
 
-    SlateRef = Slate
     pcall(function() Slate:PreloadIcons({ "lucide" }) end)
     pcall(function() Slate.Theme.Preset("Violet") end)
 
@@ -1314,7 +1336,7 @@ end
 local slateMenu, slateErr = buildSlate()
 if not slateMenu then
     pcall(function() fovGui:Destroy() end)
-    warn("[Vortex Hub] " .. tostring(slateErr))
+    warn("[Prison Life Hub] " .. tostring(slateErr))
     notify("Could not open the menu: " .. tostring(slateErr))
     return
 end
@@ -1329,7 +1351,7 @@ task.spawn(function()
         local ok, res = pcall(refreshEsp)
         if not ok and os.clock() - lastWarn > 5 then
             lastWarn = os.clock()
-            warn("[Vortex Hub] " .. tostring(res))
+            warn("[Prison Life Hub] " .. tostring(res))
         end
         task.wait(0.15)
     end
@@ -1337,8 +1359,8 @@ end)
 
 -- ------------------------------------------------------------
 -- Auto Shoot. With an enemy of the chosen team (Criminals by default) inside the Auto Shoot FOV and visible:
---   1) a gun is equipped from the backpack when the hand holds nothing, a Taser, handcuffs, etc. (Auto Equip Gun), or when the
---      gun in hand is dry and another one has ammo;
+--   1) it only shoots with the gun you are holding (it does NOT equip a gun from the backpack by itself);
+--   (the target must be inside the Silent Aim FOV circle: the same circle is used by Silent Aim and Auto Shoot)
 --   2) the shot is forced onto the target (Silent Aim does NOT have to be on);
 --   3) the shot goes through the game's own input handler: an automatic gun is HELD (the game's loop fires at the gun's own
 --      rate, the fastest the server accepts); the others get one tap per frame, so each shot leaves the instant the gun is
@@ -1364,9 +1386,10 @@ track(RunService.Heartbeat:Connect(function()
     end
     local char, hum = myParts()
     if not (char and hum and hum.Health > 0) then releaseInputs() return end
-    local ok, part = pcall(pickTarget, S.autoFov, S.silentPart, autoMode())
+    local ok, part = pcall(pickTarget, S.silentFov, S.silentPart, autoMode())
     if not (ok and part) then
         AUTO.part = nil
+        AUTO.forceUntil = 0   -- nobody inside the circle: no shot is forced and the held shot is released
         releaseInputs()
         return
     end
@@ -1377,22 +1400,14 @@ track(RunService.Heartbeat:Connect(function()
     local dry = gun and type(ammo) == "number" and ammo <= 0 and not S.infAmmo
 
     if (not gun) or dry then
-        releaseInputs()
-        if S.autoEquip and now >= AUTO.equipAt then
-            local g = bestGun(dry)
-            if g and g ~= tool then
-                AUTO.equipAt = now + 0.7
-                AUTO.nextShot = now + 0.3   -- the game needs a moment to build the gun's state after the equip
-                pcall(function() hum:EquipTool(g) end)
-            end
-        end
+        releaseInputs()   -- Auto Shoot never pulls a gun out by itself: it only shoots with the gun you hold
         return
     end
     if now < AUTO.nextShot then return end
     if tool:GetAttribute("IsReloading") == true then releaseInputs() return end
 
     AUTO.part = part
-    AUTO.forceUntil = now + 0.5
+    AUTO.forceUntil = now + 0.15
     local rate = gunInterval(tool)
     -- hit chance / body part: rolled once per shot interval, the window of the hooks is kept open in between
     if now >= AUTO.nextRoll then
@@ -1404,7 +1419,7 @@ track(RunService.Heartbeat:Connect(function()
     pcall(computeSilent)   -- the target is locked BEFORE the shot leaves
 
     local used = false
-    if S.autoShootMode == "Game Input" then
+    if true then   -- always through the game's own input; Tool:Activate below is the automatic fallback
         local isAuto = tool:GetAttribute("AutoFire") == true or S.forceAuto or S.rapidFire
         if isAuto then
             -- hold; start again if the game's loop ended (no shot for a moment)
@@ -1421,11 +1436,7 @@ track(RunService.Heartbeat:Connect(function()
     end
     if not used then
         AUTO.nextShot = now + rate
-        if S.autoShootMode == "Mouse Click" and typeof(mouse1click) == "function" then
-            pcall(mouse1click)
-        else
-            pcall(function() tool:Activate() end)
-        end
+        pcall(function() tool:Activate() end)
     end
 end))
 
@@ -1707,7 +1718,7 @@ task.spawn(function()
             local ok, err = pcall(infAmmoStep)
             if not ok and os.clock() - lastWarn > 5 then
                 lastWarn = os.clock()
-                warn("[Vortex Hub] Infinite Ammo: " .. tostring(err))
+                warn("[Prison Life Hub] Infinite Ammo: " .. tostring(err))
             end
         else
             INF.emptyAt, INF.last = nil, nil
@@ -1734,8 +1745,8 @@ ammoReport = function()
     local rb = reloadButton()
     add("TouchReloadButton: " .. (rb and (rb:GetFullName() .. " pos=" .. math.floor(rb.AbsolutePosition.X) .. "," .. math.floor(rb.AbsolutePosition.Y)
         .. " size=" .. math.floor(rb.AbsoluteSize.X) .. "x" .. math.floor(rb.AbsoluteSize.Y)) or "not visible"))
-    add("Auto Shoot: on=" .. tostring(S.autoShoot) .. " targets=" .. tostring(S.autoTarget) .. " method=" .. tostring(S.autoShootMode)
-        .. " fov=" .. tostring(S.autoFov) .. " equip=" .. tostring(S.autoEquip))
+    add("Auto Shoot: on=" .. tostring(S.autoShoot)
+        .. " fov=" .. tostring(S.silentFov))
     local tool = equippedTool()
     add("Equipped tool: " .. (tool and tool.Name or "none (equip the gun first)"))
     if tool then
@@ -1842,9 +1853,7 @@ RunService:BindToRenderStep(RS_NAME, Enum.RenderPriority.Camera.Value + 1, funct
     circAim.Size = UDim2.fromOffset(S.aimFov * 2, S.aimFov * 2)
     circAim.Visible = S.aimbot and S.showFov
     circSil.Size = UDim2.fromOffset(S.silentFov * 2, S.silentFov * 2)
-    circSil.Visible = S.silent and S.silentShowFov
-    circAuto.Size = UDim2.fromOffset(S.autoFov * 2, S.autoFov * 2)
-    circAuto.Visible = S.autoShoot and S.silentShowFov
+    circSil.Visible = (S.silent or S.autoShoot) and S.silentShowFov
 end)
 
 track(RunService.Heartbeat:Connect(function()
@@ -1920,5 +1929,5 @@ env.__PL_CLEANUP = function()
 end
 
 if S.silent or S.autoShoot then installHooks() end
-print("[Vortex Hub] Loaded")
-print("[Vortex Hub] RightShift = menu")
+notify("Prison Life Hub v2 loaded (RightShift toggles the menu)")
+
