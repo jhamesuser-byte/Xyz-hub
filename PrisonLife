@@ -1,4 +1,15 @@
-
+-- Prison Life Hub (Slate) - v2
+-- Features: team-aware ESP, Aimbot (camera), Silent Aim (hooks), FOV circle, movement utilities, gun grab
+-- Teams used by the game: Guards / Inmates / Criminals.
+-- v2 changes (based on the ammo report taken on a mobile device):
+--   * Infinite Ammo: reloads the instant the magazine is empty by calling the game's OWN reload function of the gun that is
+--     equipped right now (the old version could pick the function of an old equip) or by sending a touch on TouchReloadButton
+--     straight to the game's InputBegan handler (the game reads touches there, not the button's events).
+--   * Auto Shoot: shoots Criminals by default, equips a gun from the backpack when none (or a Taser / handcuffs) is in hand,
+--     and fires through the game's own input handler (hold for automatic guns, one tap per frame for the others), which is the
+--     fastest the gun and the server allow. It does not call ShootEvent directly (its payload is unknown).
+-- NOT verified in the game: the fake touch is accepted by the game's input handler on every executor; if it is not, the
+-- script falls back to Tool:Activate. Use "Copy Ammo Report" in the Gun Mods tab and send it if something still fails.
 
 local SLATE_URL = "https://raw.githubusercontent.com/PulseZax/Slate/refs/heads/main/.lua"
 
@@ -2226,4 +2237,4 @@ env.__PL_CLEANUP = function()
 end
 
 if S.silent or S.autoShoot then installHooks() end
-notify("Prison Life Hub v2 loaded (RightShift toggles the menu)").
+notify("Prison Life Hub v2 loaded (RightShift toggles the menu)")
