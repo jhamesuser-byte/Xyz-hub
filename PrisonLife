@@ -1,6 +1,3 @@
-
-
-
 local SLATE_URL = "https://raw.githubusercontent.com/PulseZax/Slate/refs/heads/main/.lua"
 
 local Players      = game:GetService("Players")
@@ -41,7 +38,7 @@ local S = {
     -- misc
     antiafk = true,
     -- gun pickup
-    gunPick = "All guns", autoGun = false,
+    gunPick = "All guns", autoGun = false, gunNoTp = true,   -- gunNoTp: never move the character to an item
     -- settings file
     autoSave = true,
 }
@@ -144,9 +141,18 @@ end
 -- ------------------------------------------------------------
 -- Helpers
 -- ------------------------------------------------------------
+-- Same notification style as Vortex Hub: Slate toast, Info tone, 3 s. Falls back to the Roblox one before Slate is loaded.
+local NOTIFY_TITLE = "Vortex Hub"
+local SlateRef
 local function notify(msg)
+    if SlateRef then
+        local ok = pcall(function()
+            SlateRef:Notify({ Title = NOTIFY_TITLE, Description = tostring(msg), Duration = 3, Tone = "Info" })
+        end)
+        if ok then return end
+    end
     pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Prison Life Hub", Text = tostring(msg), Duration = 3 })
+        game:GetService("StarterGui"):SetCore("SendNotification", { Title = NOTIFY_TITLE, Text = tostring(msg), Duration = 3 })
     end)
 end
 
@@ -881,9 +887,47 @@ local function pickupParts(item)
 end
 
 local grabbing = false
+-- GRAB.mode: nil = not learned yet, "stand" = the server takes the pickup from where you stand (no hop needed),
+-- "hop" = the server wants you at the item. Learned on the first grab, kept for the session.
+-- GRAB.budget = longest time (s) one trip may keep the character away from its spot; GRAB.radius = items closer than
+-- this to each other are taken from a single hop.
+local GRAB = { mode = nil, budget = 0.30, radius = 40 }
+
+local function netPing()
+    local ok, p = pcall(function() return lp:GetNetworkPing() end)
+    return (ok and type(p) == "number") and p or 0.1
+end
+
+-- which part of an item to ask for: trip 1 = ITEMPICKUP, later trips rotate to the next part
+local function partFor(e, trip)
+    return e.parts[math.min(trip, #e.parts)]
+end
+
+-- one hop serves every item of a group
+local function groupByDistance(list)
+    local out, used = {}, {}
+    for i, e in ipairs(list) do
+        if not used[e] then
+            used[e] = true
+            local g, p = { e }, e.parts[1].Position
+            for j = i + 1, #list do
+                local o = list[j]
+                if not used[o] and (o.parts[1].Position - p).Magnitude < GRAB.radius then
+                    used[o] = true
+                    g[#g + 1] = o
+                end
+            end
+            out[#out + 1] = g
+        end
+    end
+    return out
+end
+
 -- which = gun name or "All guns"; quiet = no notifications (Auto Get Gun); onDone(gotCount) is called at the end.
--- 1) the pickup is asked for from where you stand (works if the server does not check the distance);
--- 2) if it is refused, you hop onto the item, take it and are put back exactly where you were.
+-- 1) one pickup request per gun from where you stand, one frame apart, no movement (skipped once the server is known to
+--    check the distance);
+-- 2) refused guns: you hop to the item, ask for every gun of that spot at once, and are put back. A trip keeps you away
+--    GRAB.budget seconds at most; what does not fit waits for the next trip (1 s later, max 3 trips).
 local function grabGuns(which, quiet, onDone)
     local function say(msg) if not quiet then notify(msg) end end
     if grabbing then say("Already grabbing guns...") return end
@@ -906,21 +950,27 @@ local function grabGuns(which, quiet, onDone)
     grabbing = true
     task.spawn(function()
         local got, had, failed, seen = {}, {}, {}, {}
-        local back   -- where you were, set the first time the character has to move to an item
+        local todo = {}
         -- still the same living character: dying or respawning in the middle must stop the hopping
         local function living()
             local _, h, r = myParts()
             return alive and h == hum0 and r == root0 and h.Health > 0 and r.Parent ~= nil
         end
-        local function gained(before)
-            for t in pairs(ownedTools()) do
-                if not before[t] then return true end
-            end
-            return false
-        end
         local function ask(part)
             -- InvokeServer yields until the server answers: own thread, so a slow answer cannot block this loop
             task.spawn(function() pcall(function() remote:InvokeServer(part) end) end)
+        end
+        -- marks the guns that arrived, returns the ones still missing
+        local function refresh()
+            local names = {}
+            for t in pairs(ownedTools()) do names[t.Name:lower()] = true end
+            local left = {}
+            for _, e in ipairs(todo) do
+                if not e.done then
+                    if names[e.item.Name:lower()] then e.done = true else left[#left + 1] = e end
+                end
+            end
+            return left
         end
 
         pcall(function()
@@ -932,39 +982,85 @@ local function grabGuns(which, quiet, onDone)
                     if ownsByName(item.Name) then
                         had[#had + 1] = label
                     else
-                        local before = ownedTools()
-                        local parts = pickupParts(item)
-                        local ok = false
-                        if parts[1] then   -- 1) from where you stand
-                            ask(parts[1])
-                            local t0 = os.clock()
-                            while os.clock() - t0 < 0.3 and not gained(before) do task.wait(0.03) end
-                            ok = gained(before)
+                        todo[#todo + 1] = { item = item, label = label, parts = pickupParts(item) }
+                    end
+                end
+            end
+
+            local left = refresh()
+
+            -- 1) from where you stand
+            if #left > 0 and (GRAB.mode ~= "hop" or S.gunNoTp) then
+                local asked = 0
+                for _, e in ipairs(left) do
+                    if e.parts[1] then
+                        ask(e.parts[1])
+                        asked = asked + 1
+                        task.wait()   -- one frame between requests: no burst on the remote
+                    end
+                end
+                local t0, limit = os.clock(), math.max(0.25, netPing() * 2 + 0.1)
+                repeat task.wait() left = refresh() until #left == 0 or os.clock() - t0 > limit
+                if asked > 0 then
+                    GRAB.mode = (asked - #left > 0) and "stand" or "hop"
+                end
+            end
+
+            -- 2) hop trips
+            if GRAB.mode == "hop" and not S.gunNoTp then
+                for trip = 1, 3 do
+                    left = refresh()
+                    local movable = {}
+                    for _, e in ipairs(left) do
+                        if e.parts[1] and e.parts[1].Parent then movable[#movable + 1] = e end
+                    end
+                    if #movable == 0 or not living() then break end
+                    if trip > 1 then
+                        task.wait(1)
+                        if not living() then break end
+                    end
+                    local home = root0.CFrame
+                    table.sort(movable, function(a, b)
+                        return (a.parts[1].Position - home.Position).Magnitude < (b.parts[1].Position - home.Position).Magnitude
+                    end)
+                    local ping = netPing()
+                    local w = math.clamp(ping + 0.02, 0.04, 0.10)        -- server has to see the new position
+                    local settle = math.clamp(ping * 0.6 + 0.02, 0.04, 0.08)   -- time for the request to reach the server before leaving
+                    local tripStart
+                    for _, g in ipairs(groupByDistance(movable)) do
+                        local anchor = partFor(g[1], trip)
+                        if not living() or not (anchor and anchor.Parent) then break end
+                        if tripStart and os.clock() - tripStart + w + settle > GRAB.budget then break end
+                        tripStart = tripStart or os.clock()
+                        root0.CFrame = anchor.CFrame * CFrame.new(0, 2, 0)
+                        root0.AssemblyLinearVelocity = Vector3.zero
+                        task.wait(w)
+                        for _, e in ipairs(g) do
+                            local p = partFor(e, trip)
+                            if p and p.Parent then ask(p) end
                         end
-                        if not ok then   -- 2) the server wants you at the item: hop there and ask again
-                            for _, part in ipairs(parts) do
-                                if not living() or not part.Parent then break end
-                                back = back or root0.CFrame
-                                root0.CFrame = part.CFrame * CFrame.new(0, 2, 0)
-                                root0.AssemblyLinearVelocity = Vector3.zero
-                                task.wait(0.12)   -- let the server see the new position
-                                ask(part)
-                                local t0 = os.clock()
-                                while os.clock() - t0 < 0.5 and not gained(before) do task.wait(0.03) end
-                                ok = gained(before)
-                                if ok then break end
+                        local t0 = os.clock()
+                        local function groupDone()
+                            refresh()
+                            for _, e in ipairs(g) do
+                                if not e.done then return false end
                             end
+                            return true
                         end
-                        if ok then got[#got + 1] = label else failed[#failed + 1] = label end
+                        repeat task.wait() until groupDone() or os.clock() - t0 > settle
+                    end
+                    if tripStart and living() then   -- back to where you were (only while still alive)
+                        root0.CFrame = home
+                        root0.AssemblyLinearVelocity = Vector3.zero
                     end
                 end
             end
         end)
-        if back and living() then   -- back to where you were (only while still alive)
-            root0.CFrame = back
-            root0.AssemblyLinearVelocity = Vector3.zero
-        end
 
+        refresh()
+        for _, e in ipairs(todo) do
+            if e.done then got[#got + 1] = e.label else failed[#failed + 1] = e.label end
+        end
         local missing = {}
         for k in pairs(wanted) do
             if not seen[k] then missing[#missing + 1] = GUN_KEY[k] or k end
@@ -972,7 +1068,8 @@ local function grabGuns(which, quiet, onDone)
         local parts = {}
         if #got > 0 then parts[#parts + 1] = "Got: " .. table.concat(got, ", ") end
         if #had > 0 then parts[#parts + 1] = "Already had: " .. table.concat(had, ", ") end
-        if #failed > 0 then parts[#parts + 1] = "Could not take: " .. table.concat(failed, ", ") end
+        if #failed > 0 then parts[#parts + 1] = "Could not take: " .. table.concat(failed, ", ") ..
+            ((S.gunNoTp and GRAB.mode == "hop") and " (server wants you close; No teleport is on)" or "") end
         if #missing > 0 then parts[#parts + 1] = "Not in this map: " .. table.concat(missing, ", ") end
         say(#parts > 0 and table.concat(parts, " | ") or "Nothing to grab")
         grabbing = false
@@ -1113,6 +1210,7 @@ local UI = {
         } },
         { name = "Auto", items = {
             { "toggle", "Auto Get Gun (from anywhere)", "autoGun" },
+            { "toggle", "No teleport (never hop to the item)", "gunNoTp" },
         } },
     } },
     { tab = "Settings", icon = "settings", sections = {
@@ -1148,6 +1246,7 @@ local function buildSlate()
     local okL, Slate = pcall(fn)
     if not okL or not Slate then return nil, "loading Slate: " .. tostring(Slate) end
 
+    SlateRef = Slate
     pcall(function() Slate:PreloadIcons({ "lucide" }) end)
     pcall(function() Slate.Theme.Preset("Violet") end)
 
@@ -1215,7 +1314,7 @@ end
 local slateMenu, slateErr = buildSlate()
 if not slateMenu then
     pcall(function() fovGui:Destroy() end)
-    warn("[Prison Life Hub] " .. tostring(slateErr))
+    warn("[Vortex Hub] " .. tostring(slateErr))
     notify("Could not open the menu: " .. tostring(slateErr))
     return
 end
@@ -1230,7 +1329,7 @@ task.spawn(function()
         local ok, res = pcall(refreshEsp)
         if not ok and os.clock() - lastWarn > 5 then
             lastWarn = os.clock()
-            warn("[Prison Life Hub] " .. tostring(res))
+            warn("[Vortex Hub] " .. tostring(res))
         end
         task.wait(0.15)
     end
@@ -1608,7 +1707,7 @@ task.spawn(function()
             local ok, err = pcall(infAmmoStep)
             if not ok and os.clock() - lastWarn > 5 then
                 lastWarn = os.clock()
-                warn("[Prison Life Hub] Infinite Ammo: " .. tostring(err))
+                warn("[Vortex Hub] Infinite Ammo: " .. tostring(err))
             end
         else
             INF.emptyAt, INF.last = nil, nil
@@ -1821,4 +1920,5 @@ env.__PL_CLEANUP = function()
 end
 
 if S.silent or S.autoShoot then installHooks() end
-notify("Prison Life Hub v2 loaded (RightShift toggles the menu)")
+print("[Vortex Hub] Loaded")
+print("[Vortex Hub] RightShift = menu")
