@@ -1,4 +1,3 @@
-local __plOk, __plErr = xpcall(function()
 local SLATE_URL = "https://raw.githubusercontent.com/PulseZax/Slate/refs/heads/main/.lua"
 
 local Players      = game:GetService("Players")
@@ -497,9 +496,6 @@ local function pickTarget(fov, partKey, modeOverride, extra, filter, auto)   -- 
             if char and h and h.Health > 0 and not isShielded(char) then
                 for _, part in ipairs(candidates(char, partKey)) do
                     if auto and not auto.circle then
-                        -- Auto Shoot: it does not matter where the camera looks (normal view or aiming). The closest target
-                        -- inside the gun's range is taken, and the line of sight starts at YOUR head, not at the camera
-                        -- (in the normal third-person view the camera sits behind you and sees walls the gun does not).
                         local d = (part.Position - auto.origin).Magnitude
                         if d <= auto.range and d < bestD and ((not S.wallCheck) or visible(cam, part, char, auto.origin)) then
                             bestPart, bestD = part, d
@@ -594,17 +590,6 @@ local function isShotgunTool(tool)
     return false
 end
 
--- ------------------------------------------------------------
--- Silent Aim hooks (rewritten from scratch).
--- Three places are redirected, only while SIL.lock is true (a target exists) and SIL.active() (a shot window is open or a gun
--- is in hand):
---   1) workspace:Raycast / FindPartOnRay*  -> the ray of the shot is pointed at the target. NOT for shotguns: their pellets are
---      left exactly as the game made them, so the 12 fires and spreads like a normal shot;
---   2) camera:ViewportPointToRay / ScreenPointToRay -> the aim ray starts at the target (the game adds its own spread after);
---   3) Mouse.Hit / Mouse.Target / Mouse.UnitRay -> they report the target.
--- Everything that computes a new value runs inside pcall: if it fails, the game's ORIGINAL call goes through untouched, so
--- the script can never stop a shot from leaving. Calls made by the script itself are ignored (except SIL.drive, see above).
--- ------------------------------------------------------------
 local function rayTo(st, origin, direction)
     local d = st.pos - origin
     if d.Magnitude <= 0.001 then return nil end
@@ -689,8 +674,6 @@ local function computeSilent()
     SIL.cam = cam
     local heldTool = char:FindFirstChildOfClass("Tool")
     SIL.shotgun = isShotgunTool(heldTool)
-    -- "ready" = a real gun in hand: the hooks act on its shots even when no click was seen (tap without the aim mode, a held
-    -- automatic gun, the game's handler running before ours). The target must still exist (SIL.lock) for anything to change.
     local gunInHand = heldTool ~= nil and heldTool:GetAttribute("ToolType") == "Gun" and heldTool:GetAttribute("Behavior") ~= "Taser"
     SIL.ready = S.silentAlways and gunInHand and not SIL.shotgun   -- shotgun: only the window opened by the shot itself
     if gunInHand and heldTool:GetAttribute("Local_IsShooting") == true then
@@ -702,7 +685,6 @@ local function computeSilent()
     SIL.rootPos = root and root.Position or SIL.camPos
     local part
     if force and AUTO.part and AUTO.part.Parent then
-        -- Auto Shoot already picked its target (Criminals by default): the redirect goes to that one
         local h = AUTO.part.Parent:FindFirstChildOfClass("Humanoid")
         if h and h.Health > 0 and not isShielded(AUTO.part.Parent) then part = AUTO.part end
     else
@@ -714,11 +696,6 @@ local function computeSilent()
         if RT.ok then
             SIL.pos, SIL.miss = part.Position, false
         else
-            -- A failed hit chance has to look like a normal bad shot, not like a random point in a ring:
-            --  * the error grows with the distance (a shooter misses by an angle, not by a fixed size);
-            --  * it is mostly SIDEWAYS (never above the target, a little low at most);
-            --  * it is aimed at the torso, so the bullet passes beside the body instead of far over the head;
-            --  * a moving target is led too little: the shot lands behind him, as a late shot does.
             SIL.miss = true
             local torso = partOf(part.Parent, "Torso") or part
             local base = torso.Position
@@ -750,7 +727,7 @@ end
 -- ESP
 -- ------------------------------------------------------------
 local marks = {}
-local espLayer   -- full-screen Frame inside fovGui (created right after fovGui, below)
+local espLayer
 
 local function clearMark(plr)
     local m = marks[plr]
@@ -786,8 +763,6 @@ local function espText(parent, anchor, pos, size)
     return t
 end
 
--- One mark per player: a soft highlight + a screen-space frame (corner box, health bar on the LEFT side of the body, small
--- name above and distance below). The frame is moved every frame (updateEsp), the rest is refreshed every 0.15 s.
 local function ensureMark(plr, char)
     local m = marks[plr]
     if m and m.char == char and m.hl.Parent and m.box.Parent then return m end
@@ -810,7 +785,7 @@ local function ensureMark(plr, char)
     box.Visible = false
     box.Parent = espLayer
 
-    local H, V = UDim2.new(0.3, 0, 0, 1), UDim2.new(0, 1, 0.18, 0)   -- corner brackets
+    local H, V = UDim2.new(0.3, 0, 0, 1), UDim2.new(0, 1, 0.18, 0)
     local corners = {
         espFrame(box, UDim2.new(0, 0, 0, 0), H), espFrame(box, UDim2.new(1, 0, 0, 0), H, Vector2.new(1, 0)),
         espFrame(box, UDim2.new(0, 0, 1, 0), H, Vector2.new(0, 1)), espFrame(box, UDim2.new(1, 0, 1, 0), H, Vector2.new(1, 1)),
@@ -818,7 +793,6 @@ local function ensureMark(plr, char)
         espFrame(box, UDim2.new(0, 0, 1, 0), V, Vector2.new(0, 1)), espFrame(box, UDim2.new(1, 0, 1, 0), V, Vector2.new(1, 1)),
     }
 
-    -- health bar beside the body (left), filled from the bottom
     local barBg = espFrame(box, UDim2.new(0, -6, 0, 0), UDim2.new(0, 3, 1, 0))
     barBg.BackgroundColor3 = Color3.new(0, 0, 0)
     barBg.BackgroundTransparency = 0.45
@@ -890,7 +864,6 @@ local function refreshEsp()
     applyLighting()
 end
 
--- every frame: the box follows the character (feet to above the head), the bar follows the health
 local function updateEsp()
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -907,7 +880,6 @@ local function updateEsp()
                 m.box.Size = UDim2.fromOffset(math.floor(w), math.floor(h))
                 local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                 m.barFill.Size = UDim2.new(1, 0, hp, 0)
-                -- stages: green above 60%, yellow from 30% to 60%, red below 30%
                 if hp >= 0.6 then
                     m.barFill.BackgroundColor3 = Color3.fromRGB(80, 230, 100)
                 elseif hp >= 0.3 then
@@ -965,7 +937,7 @@ local function makeCircle(color)
     c.Parent = f
     local s = Instance.new("UIStroke")
     s.Color = color
-    s.Thickness = 0.6   -- thin outline
+    s.Thickness = 0.6
     s.Parent = f
     f.Parent = fovGui
     return f
@@ -974,23 +946,16 @@ local circAim = makeCircle(Color3.fromRGB(255, 255, 255))
 local circSil = makeCircle(Color3.fromRGB(190, 120, 255))
 
 -- ------------------------------------------------------------
--- Gun mods + fire rate. Structure confirmed with the Gun Inspector report taken in the game:
--- every gun is a Tool whose stats are ATTRIBUTES (FireRate, AutoFire, ReloadTime, SpreadRadius, MaxAmmo, ...).
--- When the gun is equipped, ReplicatedStorage.Scripts.ToolScripts.GunController copies them into a plain Lua "state" table
--- and reads that table from then on, so editing the attributes changes nothing: the copy has to be edited. It is found
--- with getgc and matched to the tool by Damage / MaxAmmo / Range / AccurateRange. Every equip makes a NEW table (the old
--- ones stay in memory), so the live one is the table whose EquipTime equals the tool's EquipTime attribute.
--- NOT verified: whether the server also limits the fire rate and the ammo. The client values change for sure; the real
--- number of shots per second still depends on what the server accepts. Original values are restored when a toggle is off.
+-- Gun mods + fire rate
 -- ------------------------------------------------------------
 local GS = {
-    cache = setmetatable({}, { __mode = "k" }),   -- tool -> { state tables found for it }
-    orig  = setmetatable({}, { __mode = "k" }),   -- state table -> { field = original value }
-    scan  = setmetatable({}, { __mode = "k" }),   -- tool -> { stamp, since, at, tries, reported }
-    stamp = setmetatable({}, { __mode = "k" }),   -- tool -> counter that grows on every Equipped
+    cache = setmetatable({}, { __mode = "k" }),
+    orig  = setmetatable({}, { __mode = "k" }),
+    scan  = setmetatable({}, { __mode = "k" }),
+    stamp = setmetatable({}, { __mode = "k" }),
     bound = setmetatable({}, { __mode = "k" }),
 }
-local GS_STABLE = { "Damage", "MaxAmmo", "Range", "AccurateRange" }   -- never modified, used to match table <-> tool
+local GS_STABLE = { "Damage", "MaxAmmo", "Range", "AccurateRange" }
 
 local function equippedTool()
     local char = lp.Character
@@ -1021,7 +986,6 @@ local function scanState(tool)
     return out
 end
 
--- on = true: stores the original and writes `want`; on = false: puts the original back
 local function patchField(tbl, field, want, on)
     local cur = rawget(tbl, field)
     if cur == nil then return 0 end
@@ -1043,36 +1007,27 @@ local function syncTables(tool)
     local list = GS.cache[tool]
     if not list then return 0 end
     local n = 0
-    -- while the watchdog recovers a stuck gun every mod counts as OFF (the original values are written back)
-    local paused = os.clock() < (GS.pause or 0) or isShotgunTool(tool)   -- the 12-gauge keeps its own values (fire rate, reload, spread, auto fire)
+    local paused = os.clock() < (GS.pause or 0) or isShotgunTool(tool)
     local rate = (S.fireRate or S.rapidFire) and not paused
     local auto = (S.forceAuto or S.rapidFire) and not paused
     for _, t in ipairs(list) do
-        -- FireRate is the DELAY between shots, so "+20% speed" = original delay / 1.2 (always from the gun's ORIGINAL value)
         local orig = GS.orig[t] and GS.orig[t].FireRate or rawget(t, "FireRate")
         if type(orig) == "number" then
             n = n + patchField(t, "FireRate", math.max(orig / (1 + S.fireBoost / 100), 0.01), rate)
         end
         n = n + patchField(t, "AutoFire", true, auto)
-        -- Rapid Reload: HALF of the gun's own reload time (never ~0): the server still takes its own time, and a client that
-        -- finishes far too early shoots while the server is still reloading, which is what locked the gun before
         local origR = GS.orig[t] and GS.orig[t].ReloadTime or rawget(t, "ReloadTime")
         if type(origR) == "number" then
             n = n + patchField(t, "ReloadTime", math.max(origR * 0.5, 0.3), S.fastReload and not paused)
         end
-        n = n + patchField(t, "SpreadRadius", 0, S.noRecoil and not paused)   -- this game has no recoil field: spread is what exists
+        n = n + patchField(t, "SpreadRadius", 0, S.noRecoil and not paused)
     end
     return n
 end
 
--- Infinite Ammo = a reload that never stops (its own loop, further down). The server counts the ammo too (the CurrentAmmo
--- attribute is replicated from it and drops on every shot), so a local counter cannot be faked: the moment the magazine is
--- empty (the server's number or the local one) the gun is reloaded. NOTE: the reload itself still takes the server's
--- ReloadTime (2 s for the M4A1); the client can only start it as early as possible.
 GS.reload = setmetatable({}, { __mode = "k" })
 GS.ar     = setmetatable({}, { __mode = "k" })
 
--- the state table of the CURRENT equip: its EquipTime equals the tool's EquipTime attribute (older equips leave old tables)
 local function liveTable(tool)
     local list = GS.cache[tool]
     if not list or #list == 0 then return nil end
@@ -1090,9 +1045,6 @@ local function liveTable(tool)
     return list[#list]
 end
 
--- The game's own reload function of the CURRENT equip: a GunController closure that calls InvokeServer, touches
--- Local_ReloadSession and holds the live state table as an upvalue (a closure that only holds the tool is the second choice).
--- Closures of older equips are never returned: they would work on a dead state table and do nothing.
 local function findReload(tool)
     if typeof(getgc) ~= "function" or not (debug and debug.getconstants and debug.getupvalues) then return nil end
     local live = liveTable(tool)
@@ -1125,7 +1077,6 @@ local function findReload(tool)
     return byTool
 end
 
--- applies (or restores, depending on the toggles) the mods on every gun already found, and looks for the equipped one again
 local function applyMods()
     for tool in pairs(GS.cache) do pcall(syncTables, tool) end
     local t = equippedTool()
@@ -1133,7 +1084,6 @@ local function applyMods()
 end
 local function applyAllTools() applyMods() end
 
--- Gun detection for Auto Shoot: ToolType attribute "Gun" (confirmed) or a name that looks like a gun.
 local GUN_HINTS = { "gun", "pistol", "rifle", "shotgun", "smg", "m9", "m4a1", "ak-47", "mp5", "fal", "remington", "revolver", "m700" }
 local function isGunTool(tool)
     if not tool:IsA("Tool") then return false end
@@ -1145,12 +1095,10 @@ local function isGunTool(tool)
     return false
 end
 
--- a gun that can actually hurt someone (the Taser is a gun for the game but does not kill)
 local function isRealGun(tool)
     return tool and isGunTool(tool) and tool:GetAttribute("Behavior") ~= "Taser" and tool.Name ~= "Taser"
 end
 
--- the best gun in the backpack: primary first, with ammo first (requireAmmo = only guns with ammo)
 local function bestGun(requireAmmo)
     local bp = lp:FindFirstChildOfClass("Backpack")
     if not bp then return nil end
@@ -1172,12 +1120,7 @@ local function bestGun(requireAmmo)
 end
 
 -- ------------------------------------------------------------
--- Game input driver. On mobile the game does NOT use Tool.Activated or the button events: its GunController connects one
--- UserInputService.InputBegan handler (the report shows it reads the Touch position and compares it with the AbsolutePosition
--- of TouchReloadButton) that starts the shot loop and the reload. Calling that handler with a fake touch does exactly what
--- a real finger does, for shooting (a touch away from the buttons, gpe = false) and for reloading (a touch on the reload
--- button, gpe = true, as in the report). The shot loop ends when input.UserInputState becomes End, so a held shot is
--- released by changing that field of the fake input.
+-- Game input driver
 -- ------------------------------------------------------------
 local DRV = { list = {}, at = 0 }
 
@@ -1235,8 +1178,6 @@ local function reloadButton()
     return nil
 end
 
--- variant 0 = the button's centre; 1 / 2 = shifted by the GUI inset (down / up), in case the game compares positions
--- with the inset applied
 local function tapReload(variant)
     local b = reloadButton()
     if not b then return false end
@@ -1251,7 +1192,6 @@ local function tapReload(variant)
     return true
 end
 
--- a touch point away from the reload button, the backpack bar and the mobile buttons: right half, middle height
 local function shotPos()
     local cam = workspace.CurrentCamera
     local vs = cam and cam.ViewportSize or Vector2.new(800, 400)
@@ -1266,30 +1206,20 @@ local function pressShot()
 end
 
 -- ------------------------------------------------------------
--- Gun pickup WITHOUT teleporting. The game's own pickup (ReplicatedStorage.Scripts.ClientItemHandler) calls the
--- RemoteFunction ReplicatedStorage.Remotes.InteractWithItem with a part of the item that lives in
--- Workspace.Prison_ITEMS.giver.<item name> (the report shows ITEMPICKUP / Mesh / model2 / a MeshPart). The same call is made
--- here, the character never moves, and the gun lands in the backpack.
--- Names seen in the game report: M4A1, M700, Revolver, Remington 870. M9, AK-47, MP5 and FAL are from memory: if one is not
--- in the map the notification says so. NOT verified: whether the server also checks your distance to the item; if it
--- refuses, the script hops onto the item, takes it and goes back to where you were.
--- (This function must stay ABOVE the menu table: the menu button captures the name when the table is created.)
+-- Gun pickup
 -- ------------------------------------------------------------
 local GUN_ORDER = { "M9", "Remington 870", "AK-47", "MP5", "M4A1", "M700", "FAL", "Revolver" }
 local GUN_KEY = {}
 for _, n in ipairs(GUN_ORDER) do GUN_KEY[n:lower()] = n end
 local GUN_MENU = {}
 for _, n in ipairs(GUN_ORDER) do GUN_MENU[#GUN_MENU + 1] = n end
--- one gun at a time: an old saved "All guns" is replaced by a real gun
-S.autoWantedOnly, S.autoWantedMode = true, "Criminals + hostile"   -- fixed: as a Guard, Auto Shoot only shoots Criminals / hostile players (no menu option; old saved values are ignored)
+S.autoWantedOnly, S.autoWantedMode = true, "Criminals + hostile"
 if not GUN_KEY[tostring(S.gunPick):lower()] then S.gunPick = "M4A1" end
--- Auto Get Gun has its own selection (up to 2 guns, "None" = empty)
 local AUTO_MENU = { "None" }
 for _, n in ipairs(GUN_ORDER) do AUTO_MENU[#AUTO_MENU + 1] = n end
 if S.autoGun1 ~= "None" and not GUN_KEY[tostring(S.autoGun1):lower()] then S.autoGun1 = "M4A1" end
 if S.autoGun2 ~= "None" and not GUN_KEY[tostring(S.autoGun2):lower()] then S.autoGun2 = "None" end
 
--- names (lowercase set) of the guns chosen for Auto Get Gun
 local function autoWantedSet()
     local set, n = {}, 0
     for _, g in ipairs({ S.autoGun1, S.autoGun2 }) do
@@ -1319,7 +1249,6 @@ local function ownsByName(name)
     return false
 end
 
--- parts of an item that the server may accept, ITEMPICKUP first (max 6)
 local function pickupParts(item)
     local list, seen = {}, {}
     local function add(p)
@@ -1334,25 +1263,14 @@ local function pickupParts(item)
 end
 
 local grabbing = false
--- While Auto Get Gun is working (and 2 s after) the gun mods / Auto Reload do not scan the game's memory (getgc): a gun that is
--- equipped for a moment during the grab made them scan, and that scan freezes the game for a few seconds (you stood still).
 local HOLD = { quiet = 0 }
 
--- Hop budget (the "bypass"): a player that jumps around too often is what the server's anti-teleport check kicks, so the
--- hops are limited to HOP_MAX in any HOP_WINDOW seconds; when the budget is used up the next hop simply waits for it.
--- Everything else is made to need FEWER and SHORTER hops: all guns are first asked for at once from where you stand,
--- the guns the server only gives up close are remembered (no wasted first try next time), the hops go nearest-first in one
--- trip, each hop stays on the spot only ~0.05 s, and you are put back at the end. NOT verified: the real kick rule of the
--- game; the limits below are a safe guess, so if you still get kicked lower HOP_MAX.
 local HOP_MAX, HOP_WINDOW = 4, 8
 local HOP = { stamps = {}, needsNear = {} }
--- The shield wait applies only when YOU are on the Criminals team (Guards and Inmates teleport at once).
 function HOP.shielded()
     return teamName(lp) == "Criminals" and isShielded(lp.Character)
 end
-HOP.NEAR = 80   -- studs: while the own spawn shield is up, hops / teleports up to this far are allowed, farther ones wait for it
--- Own spawn shield: waits for as long as it is up (no time limit). Stops early only if the character dies or respawns.
--- Teleporting while it is up is what killed the character.
+HOP.NEAR = 80
 function HOP.shieldDown()
     local ch = lp.Character
     while alive and lp.Character == ch and ch and isShielded(ch) do
@@ -1372,9 +1290,6 @@ local function hopAllowed()
     return #keep < HOP_MAX
 end
 
--- which = gun name or "All guns"; quiet = no notifications (Auto Get Gun); onDone(gotCount) is called at the end.
--- 1) every wanted gun is asked for at once from where you stand (works if the server does not check the distance);
--- 2) the ones refused are taken by hopping onto them, nearest first, and you are put back exactly where you were.
 local function grabGuns(which, quiet, onDone, dropHand)
     local function say(msg) if not quiet then notify(msg) end end
     if grabbing then say("Already grabbing guns...") return end
@@ -1398,8 +1313,6 @@ local function grabGuns(which, quiet, onDone, dropHand)
 
     grabbing = true
     if dropHand then HOLD.quiet = math.huge end
-    -- dropHand (Auto Get Gun): a gun that arrives while you hold nothing / something else must not stay in your hand.
-    -- Only tools that were NOT yours before the grab are put away, so a gun you equip yourself is left alone.
     local before, prevTool, doneAt = ownedTools(), nil, nil
     do local c0 = lp.Character prevTool = c0 and c0:FindFirstChildOfClass("Tool") end
     if dropHand then
@@ -1418,23 +1331,13 @@ local function grabGuns(which, quiet, onDone, dropHand)
     end
     task.spawn(function()
         local got, had, failed, seen = {}, {}, {}, {}
-        local back   -- where you were, set the first time the character has to move to an item
-        -- still the same living character: dying or respawning in the middle must stop the hopping
+        local back
         local function living()
             local _, h, r = myParts()
             return alive and h == hum0 and r == root0 and h.Health > 0 and r.Parent ~= nil
         end
         local function ask(part)
-            -- InvokeServer yields until the server answers: own thread, so a slow answer cannot block this loop
             task.spawn(function() pcall(function() remote:InvokeServer(part) end) end)
-        end
-        local function waitOwn(name, timeout)
-            local t0 = os.clock()
-            while os.clock() - t0 < timeout do
-                if ownsByName(name) then return true end
-                task.wait()
-            end
-            return ownsByName(name)
         end
 
         pcall(function()
@@ -1452,11 +1355,10 @@ local function grabGuns(which, quiet, onDone, dropHand)
                 end
             end
 
-            -- 1) all at once, from where you stand (skipped for guns already known to need a hop)
             local near = {}
             for _, e in ipairs(todo) do
                 if not HOP.needsNear[e.key] and e.parts[1] then
-                    for i = 1, math.min(#e.parts, 3) do ask(e.parts[i]) end   -- FAST: several parts at once
+                    for i = 1, math.min(#e.parts, 3) do ask(e.parts[i]) end
                     near[#near + 1] = e
                 end
             end
@@ -1476,7 +1378,6 @@ local function grabGuns(which, quiet, onDone, dropHand)
                 if ownsByName(e.item.Name) then got[#got + 1] = e.label else rest[#rest + 1] = e end
             end
 
-            -- 2) hop to the refused ones, nearest first
             local from = root0.Position
             local function dist(e)
                 local p = e.parts[1]
@@ -1487,9 +1388,9 @@ local function grabGuns(which, quiet, onDone, dropHand)
                 local ok = false
                 local part = e.parts[1]
                 if ownsByName(e.item.Name) then
-                    ok = true   -- FAST: taken together with the previous hop, no hop needed
+                    ok = true
                 elseif part and part.Parent and living() then
-                    if HOP.shielded() and (part.Position - from).Magnitude > HOP.NEAR then HOP.shieldDown() end   -- shield up: only hops within HOP.NEAR studs go at once
+                    if HOP.shielded() and (part.Position - from).Magnitude > HOP.NEAR then HOP.shieldDown() end
                     local waited = 0
                     while not hopAllowed() and waited < 10 and living() do
                         task.wait(0.05)
@@ -1500,12 +1401,9 @@ local function grabGuns(which, quiet, onDone, dropHand)
                         back = back or root0.CFrame
                         root0.CFrame = part.CFrame * CFrame.new(0, 2, 0)
                         root0.AssemblyLinearVelocity = Vector3.zero
-                        -- FAST: no fixed wait for the server to "see" the new position. The item is asked for right away
-                        -- (every part of it the first time) and asked again every ~0.06 s until it arrives (max ~0.3 s).
                         for attempt = 1, 5 do
                             if attempt == 1 then
                                 for i = 1, math.min(#e.parts, 3) do ask(e.parts[i]) end
-                                -- FAST: the other guns lying within 25 studs are asked for from this same spot
                                 for _, o in ipairs(rest) do
                                     local op = o.parts[1]
                                     if o ~= e and op and op.Parent and not ownsByName(o.item.Name)
@@ -1525,7 +1423,7 @@ local function grabGuns(which, quiet, onDone, dropHand)
                 if ok then got[#got + 1] = e.label else failed[#failed + 1] = e.label end
             end
         end)
-        if back and living() then   -- back to where you were (only while still alive)
+        if back and living() then
             HOP.stamps[#HOP.stamps + 1] = os.clock()
             root0.CFrame = back
             root0.AssemblyLinearVelocity = Vector3.zero
@@ -1548,9 +1446,6 @@ local function grabGuns(which, quiet, onDone, dropHand)
     end)
 end
 
--- Auto Get Gun: every few seconds, when one of the (up to 2) chosen guns is not in your hands or backpack, it is taken
--- and put away again (it never stays in your hand)
--- (also after every respawn, when the guns are gone). A failed round waits 20 s before the next one.
 task.spawn(function()
     local nextTry = 0
     while alive do
@@ -1566,11 +1461,11 @@ task.spawn(function()
                     if wantedSet[k] and not ownsByName(item.Name) then missing = true break end
                 end
                 if missing then
-                    nextTry = os.clock() + 3   -- a failed round waits 3 s (was 8, before that 20)
+                    nextTry = os.clock() + 3
                     local list = {}
                     for k in pairs(wantedSet) do list[#list + 1] = k end
                     grabGuns(list, true, function(n)
-                        if n > 0 then nextTry = os.clock() + 0.15 end   -- was 1 s
+                        if n > 0 then nextTry = os.clock() + 0.15 end
                     end, true)
                 else
                     nextTry = os.clock() + 0.2
@@ -1582,15 +1477,7 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------
--- Kits (one button each, data from the Gear Inspector report):
---   SWAT Kit    the SWAT uniform + the helmet + the riot shield
---   Mafia Kit   the mafia vest + the C4
---   Sniper Kit  the sniper vest
--- Items are taken like the guns: RemoteFunction ReplicatedStorage.Remotes.InteractWithItem with a part of the item that lives
--- in Workspace.Prison_ITEMS. First everything is asked for at once from where you stand; only what did not arrive is taken by
--- one short hop onto it (inside the hop budget), and you are put back. The whole thing is cut off at ~0.7 s, so it never keeps
--- you away from your place. The SWAT and Sniper items need their game pass: the SERVER decides, this script does not touch
--- that check. The helmet has no marker to verify it, so it is reported as "sent".
+-- Kits
 -- ------------------------------------------------------------
 local KitAPI = {}
 do
@@ -1621,8 +1508,6 @@ do
 
     if not KITS[S.autoKitPick] then S.autoKitPick = "SWAT Kit" end
 
-    -- quiet = no notifications (Auto Get Kit); onDone(ok) is called at the end (ok = nothing failed); returns false when it
-    -- could not even start
     function KitAPI.get(kitName, quiet, onDone, life)
         local function say(m) if not quiet then notify(m) end end
         local list = KITS[kitName]
@@ -1647,7 +1532,6 @@ do
                     if not item then
                         missing[#missing + 1] = e.item
                     elseif life and life[e.item] then
-                        -- already taken in this life (a C4 that was used, for example): never asked for again
                     elseif e.have and e.have() then
                         had[#had + 1] = e.item
                     else
@@ -1658,7 +1542,6 @@ do
                     task.spawn(function() pcall(function() remote:InvokeServer(p) end) end)
                 end
 
-                -- 1) everything at once, from where you stand
                 for _, t in ipairs(todo) do
                     for i = 1, math.min(#t.parts, 3) do ask(t.parts[i]) end
                 end
@@ -1677,14 +1560,12 @@ do
                         if t.e.have() then got[#got + 1] = t.item.Name else pending[#pending + 1] = t needsHop = true end
                     end
                 end
-                -- items that cannot be verified: if the rest needed a hop, they need it too
                 for _, t in ipairs(todo) do
                     if not t.e.have then
                         if needsHop then pending[#pending + 1] = t else sent[#sent + 1] = t.item.Name end
                     end
                 end
 
-                -- 2) one short hop onto each pending item, nearest first, then back (never later than ~0.7 s)
                 local back
                 local from = root0.Position
                 table.sort(pending, function(a, b)
@@ -1695,7 +1576,6 @@ do
                     local part = t.parts[1]
                     local verifiable = t.e.have ~= nil
                     local done = verifiable and t.e.have()
-                    -- own spawn shield up: only hops within HOP.NEAR studs go at once, farther ones wait for it (0.7 s cut-off restarts)
                     if not done and part and HOP.shielded() and (part.Position - from).Magnitude > HOP.NEAR then
                         HOP.shieldDown()
                         T0 = os.clock()
@@ -1709,7 +1589,6 @@ do
                         for attempt = 1, 4 do
                             if attempt == 1 then
                                 for i = 1, math.min(#t.parts, 3) do ask(t.parts[i]) end
-                                -- the other pending items lying within 25 studs are asked for from this same spot
                                 for _, o in ipairs(pending) do
                                     local op = o.parts[1]
                                     if o ~= t and op and op.Parent and (op.Position - part.Position).Magnitude < 25 then ask(op) end
@@ -1755,18 +1634,15 @@ do
         return true
     end
 
-    -- Auto Get Kit: once after every respawn (and once when it is switched on); a kit with failures is tried one more time
-    -- 10 s later (an item that the server refuses, e.g. for a missing game pass, must not be asked for in a loop).
     task.spawn(function()
         local doneFor, retryAt, retryFor
-        local life, lifeFor, seenAt   -- life = items already taken by Auto Get Kit since the last respawn
+        local life, lifeFor, seenAt
         while alive do
             if S.autoKit then
                 if not grabbing then
                     local _, hum, root = myParts()
                     if hum and root and hum.Health > 0 then
                         if lifeFor ~= hum then lifeFor, life, seenAt = hum, {}, os.clock() end
-                        -- no wait here: items near the character are taken at once; only a hop waits for the spawn shield
                         if hum ~= doneFor then
                             doneFor = hum
                             KitAPI.get(S.autoKitPick, true, function(ok)
@@ -1786,13 +1662,11 @@ do
     end)
 end
 
-local ammoReport   -- defined with the Infinite Ammo loop
-local playHit      -- defined with the hit sound code (movement section)
+local ammoReport
+local playHit
 
 -- ------------------------------------------------------------
--- Teleport tab. Coordinates of the Prison Life map taken from several public Prison Life scripts (they agree with each
--- other), NOT checked in this game by me: if a place puts you in the wrong spot, the map may have changed, tell me which one.
--- You land 3 studs above the point. The game's anti-teleport check is unknown: do not chain many teleports in a row.
+-- Teleport tab
 -- ------------------------------------------------------------
 local TP_PLACES = {
     { "Prison", {
@@ -1813,14 +1687,13 @@ local TP_PLACES = {
     } },
 }
 
-local savedPos   -- "Save Position" / "Go to Saved Position"
+local savedPos
 
 local function teleportTo(name, pos)
     local _, hum, root = myParts()
     if not (hum and root) or hum.Health <= 0 then notify("You are dead") return end
     if grabbing then notify("Wait: Get Gun is working") return end
     if HOP.shielded() and (pos - root.Position).Magnitude > HOP.NEAR then
-        -- spawn shield up and the place is farther than HOP.NEAR studs: wait for it to drop, then go (a second click only changes the destination)
         local first = HOP.tpWant == nil
         HOP.tpWant = { name = name, pos = pos }
         notify("Spawn shield up, teleporting when it drops: " .. name)
@@ -1865,8 +1738,7 @@ TP_SECTIONS[#TP_SECTIONS + 1] = { name = "Saved Position", items = {
 } }
 
 -- ------------------------------------------------------------
--- Car tab: teleport the car, nearest car, flip, stop. NOT verified in the game: the server may correct a car that is moved
--- too far at once (same anti-teleport risk as the player teleport).
+-- Car tab
 -- ------------------------------------------------------------
 local function carSeat()
     local _, hum = myParts()
@@ -1875,7 +1747,7 @@ end
 
 local function carModel(seat)
     local m = seat and seat:FindFirstAncestorOfClass("Model")
-    while m and m.Parent and m.Parent:IsA("Model") do m = m.Parent end   -- the whole car, not a sub-model
+    while m and m.Parent and m.Parent:IsA("Model") do m = m.Parent end
     return m
 end
 
@@ -1902,12 +1774,6 @@ local function stopCar()
     stopAssembly(seat)
 end
 
--- ------------------------------------------------------------
--- Car list / Car ESP / Bring car. Every VehicleSeat in the map is a car (Workspace.CarContainer when it exists). Car ESP is
--- a soft chams on the car. "Bring" moves the whole car in front of
--- you (and sits you in it). NOT verified in the game: a car you are not sitting in may not replicate its new position to the
--- server; that is why you are seated in it right after the bring (the driver owns the physics).
--- ------------------------------------------------------------
 local CARS = { list = {}, at = 0, sel = nil, marks = {} }
 
 local function scanCars(force)
@@ -1932,10 +1798,6 @@ local function scanCars(force)
     return out
 end
 
-local function carLabel(e)
-    return e.name .. " - " .. math.floor(e.dist) .. "m" .. (e.taken and (" (" .. (e.occ and e.occ.Name or "occupied") .. ")") or " (free)")
-end
-
 local function selectedEntry()
     for _, e in ipairs(scanCars(true)) do
         if e.seat == CARS.sel then return e end
@@ -1943,9 +1805,6 @@ local function selectedEntry()
     return nil
 end
 
--- Sits the character in the DRIVER seat. The root part is put exactly where a sitting character's root is (on top of the seat,
--- hip height above it), with the collision of the character off so the hood / roof cannot push it away, and the seat is asked to
--- take the humanoid (Seat:Sit + a touch on the seat) every 0.1 s until the game confirms it (Humanoid.SeatPart == seat).
 local function sitIn(seat, hum)
     local char = hum.Parent
     task.spawn(function()
@@ -1987,10 +1846,10 @@ local function gotoSelectedCar()
     if hum.SeatPart then notify("Leave your car first") return end
     if HOP.shielded() and e.dist > HOP.NEAR then notify("Spawn shield up: wait for it to drop") return end
     if e.taken then
-        root.CFrame = e.seat.CFrame * CFrame.new(0, 6, 0)   -- occupied: only go next to it
+        root.CFrame = e.seat.CFrame * CFrame.new(0, 6, 0)
         root.AssemblyLinearVelocity = Vector3.zero
     else
-        sitIn(e.seat, hum)   -- free: put in the driver seat
+        sitIn(e.seat, hum)
     end
 end
 
@@ -2001,8 +1860,6 @@ local function clearCarMarks()
     end
 end
 
--- Car ESP = a soft chams (Highlight) on the car, no text. Low fill, thin faint outline, so it is visible through walls without
--- being flashy.
 task.spawn(function()
     while alive do
         if S.carEsp then
@@ -2040,17 +1897,15 @@ task.spawn(function()
     end
 end)
 
--- Car dropdown (Slate Dropdown:SetOptions). The list is rebuilt only when it really changed and never while the dropdown is
--- open (SetOptions closes it). The selected car stays selected when the labels change (distance / free / occupied).
 CARS.byLabel, CARS.sig, CARS.dd = {}, "", nil
-local function dropLabel(e, rank)   -- rank 1 = the nearest car, the list goes from the nearest to the farthest
+local function dropLabel(e, rank)
     return rank .. ". " .. e.name .. " - " .. (math.floor(e.dist / 5 + 0.5) * 5) .. "m" .. (e.taken and " (taken)" or " (free)")
 end
 
 local function refreshCarList(force)
     local dd = CARS.dd
     if not dd then return end
-    if dd.handle and not dd.handle.closed then return end   -- the player is choosing: do not touch it
+    if dd.handle and not dd.handle.closed then return end
     local list = scanCars(true)
     local labels, byLabel, selLabel = {}, {}, nil
     for rank, e in ipairs(list) do
@@ -2348,16 +2203,6 @@ task.spawn(function()
     end
 end)
 
--- ------------------------------------------------------------
--- Auto Shoot. With an enemy of the chosen team (Criminals by default) inside the Auto Shoot FOV and visible:
---   1) it only shoots with the gun you are holding (it does NOT equip a gun from the backpack by itself);
---   (the target must be inside the Silent Aim FOV circle: the same circle is used by Silent Aim and Auto Shoot)
---   2) the shot is forced onto the target (Silent Aim does NOT have to be on);
---   3) the shot goes through the game's own input handler: an automatic gun is HELD (the game's loop fires at the gun's own
---      rate, the fastest the server accepts); the others get one tap per frame, so each shot leaves the instant the gun is
---      ready again. If the handler cannot be reached, Tool:Activate / mouse1click is used at the gun's rate.
--- A faster client rate is possible with Rapid Fire / Fire Rate Mod, but the server may ignore shots above the gun's rate.
--- ------------------------------------------------------------
 local function gunInterval(tool)
     local t = GS.cache[tool] and liveTable(tool)
     local rate = (t and rawget(t, "FireRate")) or tool:GetAttribute("FireRate")
@@ -2365,18 +2210,6 @@ local function gunInterval(tool)
     return math.max(rate, 0.02)
 end
 
--- ------------------------------------------------------------
--- "Wanted" players (Auto Shoot as a Guard). A player counts as wanted when ANY of these is true:
---   * he is on the Criminals team;
---   * the game marks him (a true attribute / BoolValue on the player, character or humanoid whose name has wanted / hostile /
---     crim / kos, or a number above 0 named wanted / bounty / level);
---   * he has a real gun in his hands;
---   * he hurt a Guard a moment ago (punch, hit): the closest non-Guard within 12 studs of a Guard who just lost health is
---     remembered for 60 s;
--- and he is NOT arrested / handcuffed. The game's own flags were confirmed by the Wanted Inspector report: Character
--- attributes Hostile and EquippedHostileTool (true after pulling a gun) and Trespassing. NOT verified: that punching a guard
--- also sets Hostile (only the gun was tested); the "hurt a Guard" rule below covers that case.
--- ------------------------------------------------------------
 local AGG, AGG_TTL = {}, 60
 local WANT_WORDS = { "wanted", "hostile", "crim", "kos" }
 local ARREST_WORDS = { "arrest", "handcuff", "cuffed" }
@@ -2409,9 +2242,8 @@ local function isWanted(plr)
     local hum = char:FindFirstChildOfClass("Humanoid")
     local holders = { plr, char, hum }
     if flagged(holders, ARREST_WORDS, false) then return false end
-    if teamName(plr) == "Criminals" then return true end   -- Criminals are always shot, at once
+    if teamName(plr) == "Criminals" then return true end
     if S.autoWantedMode == "Criminals only" then return false end
-    -- the game's OWN flags (confirmed with the Wanted Inspector report): attributes on the Character
     if char:GetAttribute("Hostile") == true or char:GetAttribute("EquippedHostileTool") == true then return true end
     if S.autoWantedMode == "Criminals + hostile + trespassing" and char:GetAttribute("Trespassing") == true then return true end
     if flagged(holders, WANT_WORDS, true) then return true end
@@ -2459,12 +2291,11 @@ track(Players.PlayerAdded:Connect(watchAggression))
 track(Players.PlayerRemoving:Connect(function(p) AGG[p] = nil end))
 
 track(RunService.Heartbeat:Connect(function()
-    -- the tap of the previous frame is released now
     if AUTO.pulse then
         AUTO.pulse.UserInputState = Enum.UserInputState.End
         AUTO.pulse = nil
     end
-    if not (S.autoShoot and S.silent) then   -- Auto Shoot works only while Silent Aim is on
+    if not (S.autoShoot and S.silent) then
         if AUTO.held then releaseInputs() end
         AUTO.part, AUTO.forceUntil = nil, 0
         return
@@ -2474,14 +2305,17 @@ track(RunService.Heartbeat:Connect(function()
     local wantedFilter = (S.autoWantedOnly and teamName(lp) == "Guards") and isWanted or nil
     local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
     local heldTool = char:FindFirstChildOfClass("Tool")
-    -- Auto Shoot (only with Silent Aim on) fires by itself at the closest target inside the gun's range; the circle and the
-    -- camera do not matter, the Silent Aim redirect sends the shot to him
-    local autoArgs = { origin = head and head.Position or workspace.CurrentCamera.CFrame.Position,
-        range = math.clamp(tonumber(heldTool and heldTool:GetAttribute("Range")) or 300, 50, 600) }
-    local ok, part = pcall(pickTarget, S.silentFov, S.silentPart, autoMode(), nil, wantedFilter, autoArgs)
+    -- Auto Shoot usa o mesmo FOV do Silent Aim (S.silentFov), respeitando o alcance da arma e a origem/visibilidade
+    local autoArgs = {
+        circle = true,
+        origin = head and head.Position or workspace.CurrentCamera.CFrame.Position,
+        range = math.clamp(tonumber(heldTool and heldTool:GetAttribute("Range")) or 300, 50, 600),
+    }
+    local aimExtra = (os.clock() - (SIL.aimAt or -9) < 1.5) and SIL.aimPoint or nil
+    local ok, part = pcall(pickTarget, S.silentFov, S.silentPart, autoMode(), aimExtra, wantedFilter, autoArgs)
     if not (ok and part) then
         AUTO.part = nil
-        AUTO.forceUntil = 0   -- nobody inside the circle: no shot is forced and the held shot is released
+        AUTO.forceUntil = 0
         releaseInputs()
         return
     end
@@ -2492,7 +2326,7 @@ track(RunService.Heartbeat:Connect(function()
     local dry = gun and type(ammo) == "number" and ammo <= 0
 
     if (not gun) or dry then
-        releaseInputs()   -- Auto Shoot never pulls a gun out by itself: it only shoots with the gun you hold
+        releaseInputs()
         return
     end
     if now < AUTO.nextShot then return end
@@ -2501,20 +2335,18 @@ track(RunService.Heartbeat:Connect(function()
     AUTO.part = part
     AUTO.forceUntil = now + 0.15
     local rate = gunInterval(tool)
-    -- hit chance / body part: rolled once per shot interval, the window of the hooks is kept open in between
     if now >= AUTO.nextRoll then
         pcall(openWindow, true)
         AUTO.nextRoll = now + rate
     else
         SIL.shotUntil = math.max(SIL.shotUntil, now + 0.4)
     end
-    pcall(computeSilent)   -- the target is locked BEFORE the shot leaves
+    pcall(computeSilent)
 
     local used = false
-    if true then   -- always through the game's own input; Tool:Activate below is the automatic fallback
+    if true then
         local isAuto = tool:GetAttribute("AutoFire") == true or S.forceAuto or S.rapidFire
         if isAuto then
-            -- hold; start again if the game's loop ended (no shot for a moment)
             if not AUTO.held or (tool:GetAttribute("Local_IsShooting") ~= true and now - AUTO.pressAt > 0.2) then
                 if AUTO.held then AUTO.held.UserInputState = Enum.UserInputState.End end
                 AUTO.held = pressShot()
@@ -2533,25 +2365,11 @@ track(RunService.Heartbeat:Connect(function()
 end))
 
 -- ------------------------------------------------------------
--- Infinite Ammo (own loop). The ammo is read from the tool's attributes (CurrentAmmo from the server, Local_CurrentAmmo /
--- IsReloading when the game writes them) and the state table, and when the magazine is empty a reload is started with the
--- first method that works on THIS device. The methods are tried in turn, and the one that worked is remembered and used
--- first from then on:
---   game      the game's own reload function of the CURRENT equip (needs getgc; found by its constants and its upvalues)
---   tap0/1/2  a fake touch on TouchReloadButton sent to the game's InputBegan handler (the way the game reads the touch)
---   cas       the reload action bound with ContextActionService (if the game has one)
---   guiSignal fires the events of an on-screen button named / labelled "Reload"
---   guiTap    taps that button with a virtual touch / mouse click
---   key       the R key (PC)
---   activate  Tool:Activate() on the empty gun
--- "Copy Ammo Report" (Gun Mods tab) copies what this device and this gun offer, to find out what is missing.
+-- Infinite Ammo
 -- ------------------------------------------------------------
 local INF = { tool = nil, pos = 0, last = nil, good = nil, firedAt = 0, emptyAt = nil, total = 0, warned = false,
     blind = false, fn = setmetatable({}, { __mode = "k" }), announced = nil,
     lastShot = 0, prevAmmo = nil, ammoAtTry = nil, wasReloading = false, reloadStart = nil, lastReload = nil }
--- Only methods that talk to the game's own code. The ones that send REAL input (the R key, mouse clicks / touches through
--- VirtualInputManager, Tool:Activate) were removed: they cancelled your movement stick (you stopped running), pressed keys
--- by themselves and interrupted shots.
 local INF_ORDER = { "game", "tap0", "tap1", "tap2", "cas", "guiSignal" }
 
 local function guiReloadButtons()
@@ -2656,8 +2474,6 @@ local function keyReload()
     return fired
 end
 
--- the game's reload function of the current equip, looked up again when the equip changes (EquipTime) or, while it was
--- not found, once a second
 local function reloadFn(tool)
     local eq = tool:GetAttribute("EquipTime")
     local rec = INF.fn[tool]
@@ -2668,8 +2484,6 @@ local function reloadFn(tool)
     return rec.f
 end
 
--- true when the method could be tried on this device (even if it ends up doing nothing).
--- canShoot = the magazine is empty, so Tool:Activate can be used (with ammo left it would fire a bullet).
 local function attemptReload(name, tool, canShoot)
     if name == "game" then
         local fn = reloadFn(tool)
@@ -2732,18 +2546,15 @@ local function infAmmoStep()
         return
     end
 
-    -- how long the game's reload really takes (shown in the report)
     if reloading and not INF.wasReloading then INF.reloadStart = now end
     if not reloading and INF.wasReloading and INF.reloadStart then INF.lastReload = now - INF.reloadStart end
     INF.wasReloading = reloading
 
-    -- the moment of the last shot: the ammo dropped, or the gun is shooting
     if (INF.prevAmmo and ammo and ammo < INF.prevAmmo) or tool:GetAttribute("Local_IsShooting") == true then
         INF.lastShot = now
     end
     INF.prevAmmo = ammo
 
-    -- the last try worked when the reload started or the ammo went up
     if INF.last and (reloading or (ammo and INF.ammoAtTry and ammo > INF.ammoAtTry)) then
         INF.good, INF.last = INF.last, nil
         if INF.announced ~= INF.good then
@@ -2751,7 +2562,6 @@ local function infAmmoStep()
         end
     end
 
-    -- reload when empty, or (Top Up) between fights: not shooting for a moment and the magazine is not full
     local max = tonumber(tool:GetAttribute("MaxAmmo"))
     local topUp = S.topUp and not empty and ammo ~= nil and max ~= nil and ammo < max and now - INF.lastShot >= 0.8
     if not empty and not topUp then INF.emptyAt = nil return end
@@ -2761,20 +2571,14 @@ local function infAmmoStep()
         INF.emptyAt = INF.emptyAt or now
         if now - INF.emptyAt < S.autoReloadDelay / 1000 then return end
     end
-    -- how long a try gets to show a result: short when the game exposes IsReloading (the server answers in ~0.15 s),
-    -- else the reload time + a margin
-    -- A new reload attempt CANCELS the one in progress (the game keeps a reload session number), so after an attempt the
-    -- whole server reload time has to pass before trying again: attempts every 0.4 s kept the gun reloading forever.
     local window = math.max(tonumber(tool:GetAttribute("ReloadTime")) or 1.5, 0.3) + 0.6
     if now - INF.firedAt < window then return end
 
-    if INF.last then   -- the last try did nothing
+    if INF.last then
         if INF.good == INF.last then INF.good = nil end
         INF.last = nil
     end
 
-    -- the server says empty but the local counter still shows ammo: the game would refuse to reload, so the local
-    -- counter is put at zero first (it is only the client's own copy)
     if t and type(srv) == "number" and srv <= 0 and type(stLoc) == "number" and stLoc > 0 then
         pcall(function() t.Local_CurrentAmmo = 0 end)
     end
@@ -2816,8 +2620,6 @@ task.spawn(function()
     end
 end)
 
--- Watchdog: a gun that stays "reloading" far longer than its reload time (or "shooting" while the ammo does not change) is stuck.
--- It is freed without a reset: the mods are paused (original values written back) and the gun is equipped again.
 local WD = { tool = nil, reloadSince = nil, shootSince = nil, lastAmmo = nil, ammoAt = 0 }
 local function unstick(tool)
     GS.pause = os.clock() + 4
@@ -2856,7 +2658,6 @@ task.spawn(function()
     end
 end)
 
--- everything this device and this gun offer for a reload, copied to the clipboard (and printed)
 ammoReport = function()
     local lines = {}
     local function add(s) lines[#lines + 1] = s end
@@ -2910,7 +2711,6 @@ ammoReport = function()
     notify(ok and "Ammo report copied to the clipboard" or "Ammo report printed to the console (no clipboard)")
 end
 
--- gun mods + fire rate loop: the state table is created on every equip, so it is looked up again after each Equipped
 task.spawn(function()
     while alive do
         local tool = equippedTool()
@@ -2929,8 +2729,6 @@ task.spawn(function()
             end
             local list = GS.cache[tool]
             local found = list and #list or 0
-            -- scans at +0.15s and +1.2s after the equip (the first one may only see the previous equip's table), then
-            -- every 1.5s while nothing was found
             local due = false
             if rec.tries == 0 then due = now - rec.since >= 0.15
             elseif rec.tries == 1 then due = now - rec.since >= 1.2
@@ -2949,11 +2747,10 @@ task.spawn(function()
                 rec.reported = true
             end
         end
-        task.wait(S.infAmmo and 0.05 or 0.15)   -- Infinite Ammo has to notice an empty magazine at once
+        task.wait(S.infAmmo and 0.05 or 0.15)
     end
 end)
 
--- Bound after the default camera script so the aimbot's CFrame is not overwritten
 local RS_NAME = "PrisonLifeHub_Aim"
 pcall(function() RunService:UnbindFromRenderStep(RS_NAME) end)
 RunService:BindToRenderStep(RS_NAME, Enum.RenderPriority.Camera.Value + 1, function()
@@ -2973,7 +2770,7 @@ RunService:BindToRenderStep(RS_NAME, Enum.RenderPriority.Camera.Value + 1, funct
     circAim.Size = UDim2.fromOffset(S.aimFov * 2, S.aimFov * 2)
     circAim.Visible = S.aimbot and S.showFov
     circSil.Size = UDim2.fromOffset(S.silentFov * 2, S.silentFov * 2)
-    circSil.Visible = S.silent and S.silentShowFov   -- Auto Shoot no longer uses the circle
+    circSil.Visible = (S.silent or S.autoShoot) and S.silentShowFov
 end)
 
 track(RunService.Heartbeat:Connect(function()
@@ -2987,12 +2784,7 @@ track(RunService.Heartbeat:Connect(function()
 end))
 
 -- ------------------------------------------------------------
--- Noclip (rebuilt). Every part of the target (your character, or the car you sit in) gets CanCollide = false, so walls, doors and
--- fences do not stop it. The part list follows DescendantAdded (tools, accessories, new car parts are caught at once) and the
--- collision is switched off on Stepped (right before the physics step), Heartbeat and RenderStepped, so a game script that turns
--- CanCollide back on cannot win. The ORIGINAL CanCollide of every part is remembered and put back when the noclip ends.
--- A Humanoid keeps standing on the floor with CanCollide off (its floor check is a ray), so you walk through walls, not floors.
--- NOT verified in the game: if the server checks your position it can still pull you back.
+-- Noclip
 -- ------------------------------------------------------------
 local NC = { orig = setmetatable({}, { __mode = "k" }) }
 local function ghostNew() return { target = nil, list = {}, con = nil } end
@@ -3041,8 +2833,6 @@ local function ghostApply(g)
     end
 end
 
--- Player noclip = the exact method of Infinite Yield's "noclip" command (the one that is known to work in most games): on every
--- Stepped, every BasePart of the character that still has CanCollide on is turned off; when it ends, they are turned back on.
 NC.iy = {}
 local function ncApply()
     local char = lp.Character
@@ -3065,8 +2855,7 @@ local function ncApply()
     ghostSet(NC.car, carOn and carModel(seat) or nil)
     ghostApply(NC.car)
 end
-do   -- own scope: the main chunk is close to Luau's limit of 200 local variables
--- errors of the noclip step are shown (at most one every 5 s) instead of being swallowed
+do
 local ncWarn = 0
 local function ncSafe()
     local ok, err = pcall(ncApply)
@@ -3080,16 +2869,12 @@ track(RunService.Heartbeat:Connect(ncSafe))
 track(RunService.RenderStepped:Connect(ncSafe))
 pcall(function() track(RunService.PreSimulation:Connect(ncSafe)) end)
 
--- Second layer: PHASE THROUGH. If the game still blocks the character (it wants to move but is not moving), the wall in front is
--- found with a ray, the far side of that wall is found with a ray from behind it, and the character is put just past it.
--- It works even when the game keeps turning CanCollide back on. It only acts when the character is really stuck, so with the
--- collision off you simply walk through and never see it.
 local NCW = { stuck = 0, cool = 0 }
 local ncwParams = RaycastParams.new()
 ncwParams.FilterType = Enum.RaycastFilterType.Exclude
 local ncwFar = RaycastParams.new()
 ncwFar.FilterType = Enum.RaycastFilterType.Include
-local NCW_MAX = 16   -- thickest wall that can be crossed (studs)
+local NCW_MAX = 16
 
 track(RunService.Heartbeat:Connect(function(dt)
     if not S.noclip then NCW.stuck = 0 return end
@@ -3109,7 +2894,7 @@ track(RunService.Heartbeat:Connect(function(dt)
         local r = workspace.Raycast(workspace, root.Position, dir * 3.5, ncwParams)
         if not r then break end
         if r.Instance.CanCollide then hit = r break end
-        ignore[#ignore + 1] = r.Instance   -- a part you can walk through anyway
+        ignore[#ignore + 1] = r.Instance
     end
     if not hit then return end
     ncwFar.FilterDescendantsInstances = { hit.Instance }
@@ -3123,11 +2908,7 @@ end))
 end
 
 -- ------------------------------------------------------------
--- Fly / Fly Car. The direction comes from the joystick / WASD (Humanoid.MoveDirection, so it works on mobile too) relative
--- to the camera: forward = where the camera looks (up and down included). Up = Space / the jump button, down = Shift / Ctrl
--- (or look down while moving forward). Fly car: while sitting in a car, the throttle moves the car along its own front,
--- steering turns it, Space / jump = up, Shift = down, and looking up/down while driving climbs/dives.
--- BEST EFFORT, not verified in the game: the server may still correct a car or a player that moves too fast.
+-- Fly / Fly Car
 -- ------------------------------------------------------------
 local FLY = { bv = nil, bg = nil, cbv = nil, cbg = nil, upUntil = 0, yaw = 0, base = CFrame.identity, seat = nil, ps = false }
 track(UIS.JumpRequest:Connect(function() FLY.upUntil = os.clock() + 0.3 end))
@@ -3180,7 +2961,6 @@ local function flyStep(dt)
     local mv = hum.MoveDirection
     local seat = hum.SeatPart
 
-    -- character fly (never while sitting)
     if S.fly and not seat then
         if not (FLY.bv and FLY.bv.Parent == root) then
             flyKill("bv") flyKill("bg")
@@ -3203,7 +2983,6 @@ local function flyStep(dt)
         end
     end
 
-    -- car fly (only while sitting in a car)
     if S.carFly and seat then
         local rp = seat.AssemblyRootPart or seat
         if FLY.seat ~= seat or not (FLY.cbv and FLY.cbv.Parent == rp) then
@@ -3240,11 +3019,6 @@ track(RunService.Heartbeat:Connect(function(dt)
     end
 end))
 
--- Noclip Car drive (rebuilt). Collision of the car is off (see the Noclip section), so the wheels cannot grip: the car is moved with a
--- BodyVelocity + BodyGyro, the same way Fly Car does, but it FOLLOWS THE GROUND: a ray down keeps it at the height it had when you
--- turned the option on, so it drives over the street (and through walls) instead of floating away. Throttle = forward / back
--- along the seat's front, steering turns it, Space / jump = higher, Shift = lower (the new height is kept). Speed changes
--- smoothly. NOT verified in the game.
 local NCAR = { bv = nil, bg = nil, seat = nil, yaw = 0, base = CFrame.identity, vel = Vector3.zero, hover = 4 }
 local ncarRay = RaycastParams.new()
 ncarRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -3289,7 +3063,7 @@ track(RunService.Heartbeat:Connect(function(dt)
         NCAR.bv, NCAR.bg, NCAR.seat = bv, bg, seat
         NCAR.yaw, NCAR.base, NCAR.vel = 0, rp.CFrame.Rotation, Vector3.zero
         local gy = ncarGround(rp, model)
-        NCAR.hover = gy and math.clamp(rp.Position.Y - gy, 1, 30) or 4   -- the height it has right now
+        NCAR.hover = gy and math.clamp(rp.Position.Y - gy, 1, 30) or 4
     end
 
     local look = seat.CFrame.LookVector
@@ -3298,9 +3072,8 @@ track(RunService.Heartbeat:Connect(function(dt)
     fwd = fwd.Unit
     local sp = S.carNoclipSpeed
     local target = fwd * (seat.ThrottleFloat * sp)
-    NCAR.vel = NCAR.vel:Lerp(target, 1 - math.exp(-6 * dt))   -- smooth speed up / slow down
+    NCAR.vel = NCAR.vel:Lerp(target, 1 - math.exp(-6 * dt))
 
-    -- height: follow the ground, Space / Shift change the kept height
     local v = flyVertical()
     if v ~= 0 then NCAR.hover = math.clamp(NCAR.hover + v * 25 * dt, 1, 60) end
     local vy = 0
@@ -3312,7 +3085,6 @@ track(RunService.Heartbeat:Connect(function(dt)
     NCAR.bg.CFrame = CFrame.Angles(0, NCAR.yaw, 0) * NCAR.base
 end))
 
--- Car Boost: while you accelerate in a car on the ground, the speed grows towards the chosen maximum
 track(RunService.Heartbeat:Connect(function(dt)
     if not S.carBoost or S.carFly or S.carNoclip then return end
     local _, hum = myParts()
@@ -3325,7 +3097,7 @@ track(RunService.Heartbeat:Connect(function(dt)
     local flat = Vector3.new(vel.X, 0, vel.Z)
     local dir
     if flat.Magnitude > 3 then
-        dir = flat.Unit   -- follows the real movement (forward or reverse)
+        dir = flat.Unit
     else
         local l = seat.CFrame.LookVector
         dir = Vector3.new(l.X, 0, l.Z)
@@ -3339,9 +3111,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ------------------------------------------------------------
--- Hit sounds. A drop in an enemy's health counts as YOUR hit when you fired / clicked a moment ago, when the gun is shooting
--- or when Auto Shoot is holding the trigger. The sound is played locally. NOT verified: other players shooting the same
--- enemy at the same moment can also trigger it, and a sound ID can be taken down by Roblox (pick another one in the menu).
+-- Hit sounds
 -- ------------------------------------------------------------
 playHit = function(preview)
     local now = os.clock()
@@ -3401,11 +3171,11 @@ track(lp.Idled:Connect(function()
 end))
 
 -- ------------------------------------------------------------
--- Cleanup (running the script again cleans up the previous instance)
+-- Cleanup
 -- ------------------------------------------------------------
 env.__PL_CLEANUP = function()
     alive = false
-    if S.autoSave then pcall(saveSettings) end   -- before the flags below are reset
+    if S.autoSave then pcall(saveSettings) end
     S.silent, S.aimbot, S.speed, S.jump, S.noclip, S.fullbright = false, false, false, false, false, false
     pcall(applyAllTools, false)
     S.fireRate, S.rapidFire = false, false
@@ -3421,7 +3191,7 @@ env.__PL_CLEANUP = function()
     pcall(applyMods)
     SIL.lock = false
     SIL.drive = false
-    env.__PL_SIL = nil   -- hooks that stay installed become pass-through
+    env.__PL_SIL = nil
     pcall(function() RunService:UnbindFromRenderStep(RS_NAME) end)
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(applyLighting)
@@ -3436,12 +3206,3 @@ end
 
 if S.silent or S.autoShoot then installHooks() end
 notify("Prison Life Hub v2 loaded (RightShift toggles the menu)")
-
-end)
-if not __plOk then
-    warn("[Prison Life Hub] LOAD ERROR: " .. tostring(__plErr))
-    pcall(function()
-        game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Prison Life Hub - error", Text = tostring(__plErr):sub(1, 220), Duration = 20 })
-    end)
-    if typeof(setclipboard) == "function" then pcall(setclipboard, tostring(__plErr)) end
-end
