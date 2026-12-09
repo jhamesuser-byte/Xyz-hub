@@ -505,7 +505,9 @@ local function pickTarget(fov, partKey, modeOverride, extra, filter, auto)   -- 
                     local sp, on = cam:WorldToViewportPoint(part.Position)
                     if on and sp.Z > 0 then
                         local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                        if extra then d = math.min(d, (Vector2.new(sp.X, sp.Y) - extra).Magnitude) end
+                        if extra and not (auto and auto.circle) then
+                            d = math.min(d, (Vector2.new(sp.X, sp.Y) - extra).Magnitude)
+                        end
                         local inRange = (not auto) or (part.Position - auto.origin).Magnitude <= auto.range
                         if d <= fov and d < bestD and inRange and ((not S.wallCheck) or visible(cam, part, char, auto and auto.origin)) then
                             bestPart, bestD = part, d
@@ -667,7 +669,7 @@ end
 local function computeSilent()
     SIL.lock = false
     local force = S.autoShoot and os.clock() < AUTO.forceUntil   -- Auto Shoot forces the redirect for its own shots
-    if not (S.silent or force) then SIL.held = nil return end
+    if not (S.silent or S.autoShoot or force) then SIL.held = nil return end
     local cam = workspace.CurrentCamera
     local char, hum, root = myParts()
     if not cam or not char or not hum or hum.Health <= 0 then return end
@@ -675,7 +677,7 @@ local function computeSilent()
     local heldTool = char:FindFirstChildOfClass("Tool")
     SIL.shotgun = isShotgunTool(heldTool)
     local gunInHand = heldTool ~= nil and heldTool:GetAttribute("ToolType") == "Gun" and heldTool:GetAttribute("Behavior") ~= "Taser"
-    SIL.ready = S.silentAlways and gunInHand and not SIL.shotgun   -- shotgun: only the window opened by the shot itself
+    SIL.ready = (S.silentAlways or S.autoShoot) and gunInHand and not SIL.shotgun   -- shotgun: only the window opened by the shot itself
     if gunInHand and heldTool:GetAttribute("Local_IsShooting") == true then
         local nowT = os.clock()
         SIL.shotUntil = math.max(SIL.shotUntil, nowT + 0.3)   -- a held gun keeps the window open
@@ -684,10 +686,11 @@ local function computeSilent()
     SIL.camPos = cam.CFrame.Position
     SIL.rootPos = root and root.Position or SIL.camPos
     local part
-    if force and AUTO.part and AUTO.part.Parent then
+    if (force or S.autoShoot) and AUTO.part and AUTO.part.Parent then
         local h = AUTO.part.Parent:FindFirstChildOfClass("Humanoid")
         if h and h.Health > 0 and not isShielded(AUTO.part.Parent) then part = AUTO.part end
-    else
+    end
+    if not part and S.silent then
         part = pickTarget(S.silentFov, S.silentPart, nil, (os.clock() - (SIL.aimAt or -9) < 1.5) and SIL.aimPoint or nil)
     end
     SIL.held = part
@@ -922,6 +925,7 @@ espLayer = Instance.new("Frame")
 espLayer.Name = "PL_Esp"
 espLayer.BackgroundTransparency = 1
 espLayer.BorderSizePixel = 0
+espLayer.Active = false
 espLayer.Size = UDim2.fromScale(1, 1)
 espLayer.Parent = fovGui
 
@@ -1192,16 +1196,34 @@ local function tapReload(variant)
     return true
 end
 
-local function shotPos()
+local function shotPos(targetPart)
     local cam = workspace.CurrentCamera
     local vs = cam and cam.ViewportSize or Vector2.new(800, 400)
+    -- No mobile, mantem o ponto de disparo longe do analogico/arraste para nao atrapalhar andar ou virar
+    if UIS.TouchEnabled then
+        return vs.X * 0.82, vs.Y * 0.22
+    end
+    -- Mantem um ponto seguro fora de botoes de UI; o redirecionamento real vem dos hooks do Silent Aim
+    if cam and targetPart then
+        local sp, on = cam:WorldToViewportPoint(targetPart.Position)
+        if on and sp.Z > 0 and sp.X > 60 and sp.X < vs.X - 60 and sp.Y > 60 and sp.Y < vs.Y - 90 then
+            return sp.X, sp.Y
+        end
+    end
     return vs.X * 0.72, vs.Y * 0.5
 end
 
-local function pressShot()
-    local x, y = shotPos()
-    local input = fakeInput(x, y)
-    if driveInput(input, false) then return input end
+local function pressShot(targetPart)
+    local x, y = shotPos(targetPart)
+    local input = fakeInput(x, y) -- mantem Enum.UserInputType.Touch para o GunController nao cancelar por falta de clique fisico
+    if driveInput(input, false) then
+        if UIS.TouchEnabled then
+            task.delay(0.03, function()
+                if input then input.UserInputState = Enum.UserInputState.End end
+            end)
+        end
+        return input
+    end
     return nil
 end
 
@@ -2295,7 +2317,7 @@ track(RunService.Heartbeat:Connect(function()
         AUTO.pulse.UserInputState = Enum.UserInputState.End
         AUTO.pulse = nil
     end
-    if not (S.autoShoot and S.silent) then
+    if not S.autoShoot then
         if AUTO.held then releaseInputs() end
         AUTO.part, AUTO.forceUntil = nil, 0
         return
@@ -2305,10 +2327,10 @@ track(RunService.Heartbeat:Connect(function()
     local wantedFilter = (S.autoWantedOnly and teamName(lp) == "Guards") and isWanted or nil
     local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
     local heldTool = char:FindFirstChildOfClass("Tool")
-    -- Auto Shoot usa o mesmo FOV do Silent Aim (S.silentFov), respeitando o alcance da arma e a origem/visibilidade
+    local cam = workspace.CurrentCamera
     local autoArgs = {
         circle = true,
-        origin = head and head.Position or workspace.CurrentCamera.CFrame.Position,
+        origin = head and head.Position or (cam and cam.CFrame.Position or Vector3.zero),
         range = math.clamp(tonumber(heldTool and heldTool:GetAttribute("Range")) or 300, 50, 600),
     }
     local aimExtra = (os.clock() - (SIL.aimAt or -9) < 1.5) and SIL.aimPoint or nil
@@ -2333,7 +2355,7 @@ track(RunService.Heartbeat:Connect(function()
     if tool:GetAttribute("IsReloading") == true then releaseInputs() return end
 
     AUTO.part = part
-    AUTO.forceUntil = now + 0.15
+    AUTO.forceUntil = now + 0.25
     local rate = gunInterval(tool)
     if now >= AUTO.nextRoll then
         pcall(openWindow, true)
@@ -2343,24 +2365,59 @@ track(RunService.Heartbeat:Connect(function()
     end
     pcall(computeSilent)
 
+    local isAuto = tool:GetAttribute("AutoFire") == true or S.forceAuto or S.rapidFire
+    local thirdPerson = cam and (cam.CFrame.Position - cam.Focus.Position).Magnitude > 1.5
     local used = false
-    if true then
-        local isAuto = tool:GetAttribute("AutoFire") == true or S.forceAuto or S.rapidFire
-        if isAuto then
-            if not AUTO.held or (tool:GetAttribute("Local_IsShooting") ~= true and now - AUTO.pressAt > 0.2) then
+
+    -- Disparo direto via ReplicatedStorage.GunRemotes.ShootEvent (capturado em 3a pessoa)
+    local gunRemotes = game:GetService("ReplicatedStorage"):FindFirstChild("GunRemotes")
+    local shootEv = gunRemotes and gunRemotes:FindFirstChild("ShootEvent")
+    if shootEv and shootEv:IsA("RemoteEvent") and part and part.Parent then
+        local muzzleOrigin = (head and head.Position) or (cam and cam.CFrame.Position) or Vector3.zero
+        local aimPos = SIL.pos or part.Position
+        local okFire = pcall(function()
+            shootEv:FireServer({
+                { muzzleOrigin, aimPos, part }
+            })
+        end)
+        if okFire then
+            used = true
+            AUTO.nextShot = now + (isAuto and math.max(rate * 0.85, 0.06) or rate)
+            HIT.shot = now
+        end
+    end
+
+    if not used then
+        if UIS.TouchEnabled then
+            if AUTO.held then releaseInputs() end
+            AUTO.pulse = pressShot(part)
+            used = AUTO.pulse ~= nil
+            AUTO.nextShot = now + (isAuto and math.max(rate * 0.65, 0.06) or rate)
+            if thirdPerson and tool:GetAttribute("IsReloading") ~= true then
+                pcall(function() tool:Activate() end)
+            end
+        elseif isAuto then
+            if not AUTO.held or (tool:GetAttribute("Local_IsShooting") ~= true and now - AUTO.pressAt > math.max(rate * 1.5, 0.15)) then
                 if AUTO.held then AUTO.held.UserInputState = Enum.UserInputState.End end
-                AUTO.held = pressShot()
+                AUTO.held = pressShot(part)
                 AUTO.pressAt = now
             end
             used = AUTO.held ~= nil
+            if thirdPerson and tool:GetAttribute("Local_IsShooting") ~= true and tool:GetAttribute("IsReloading") ~= true then
+                pcall(function() tool:Activate() end)
+            end
         else
-            AUTO.pulse = pressShot()
+            AUTO.pulse = pressShot(part)
             used = AUTO.pulse ~= nil
+            AUTO.nextShot = now + rate
+            if thirdPerson and tool:GetAttribute("IsReloading") ~= true then
+                pcall(function() tool:Activate() end)
+            end
         end
-    end
-    if not used then
-        AUTO.nextShot = now + rate
-        pcall(function() tool:Activate() end)
+        if not used then
+            AUTO.nextShot = now + rate
+            pcall(function() tool:Activate() end)
+        end
     end
 end))
 
@@ -2928,10 +2985,11 @@ local function flyCleanup()
     end
 end
 
+FLY.downHold = false
 local function flyVertical()
     local v = 0
     if UIS:IsKeyDown(Enum.KeyCode.Space) or os.clock() < FLY.upUntil then v = v + 1 end
-    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then v = v - 1 end
+    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.LeftControl) or FLY.downHold then v = v - 1 end
     return v
 end
 
@@ -3008,6 +3066,73 @@ local function flyStep(dt)
         FLY.seat = nil
     end
 end
+
+
+local mobFlyGui
+local function syncMobileFly()
+    local active = alive and UIS.TouchEnabled and (S.fly or S.carFly)
+    if not active then
+        if mobFlyGui then pcall(function() mobFlyGui:Destroy() end) mobFlyGui = nil end
+        FLY.downHold = false
+        return
+    end
+    if mobFlyGui and mobFlyGui.Parent then return end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "PL_MobFly"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 2147482998
+    local mounted = false
+    for _, getP in ipairs({
+        function() return (typeof(gethui) == "function") and gethui() or nil end,
+        function() return lp:FindFirstChildOfClass("PlayerGui") end,
+        function() return game:GetService("CoreGui") end,
+    }) do
+        local ok = pcall(function() sg.Parent = getP() end)
+        if ok and sg.Parent then mounted = true break end
+    end
+    if not mounted then pcall(function() sg:Destroy() end) return end
+
+    local function mkBtn(txt, yOff, onDown, onUp)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(74, 34)
+        b.Position = UDim2.new(1, -86, 0.55, yOff)
+        b.BackgroundColor3 = Color3.fromRGB(28, 18, 44)
+        b.BackgroundTransparency = 0.15
+        b.TextColor3 = Color3.fromRGB(240, 232, 250)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.Text = txt
+        b.Parent = sg
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = b
+        b.InputBegan:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                if onDown then onDown() end
+            end
+        end)
+        b.InputEnded:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                if onUp then onUp() end
+            end
+        end)
+    end
+
+    mkBtn("Subir", -42, function() FLY.upUntil = os.clock() + 10 end, function() FLY.upUntil = 0 end)
+    mkBtn("Descer", 0, function() FLY.downHold = true end, function() FLY.downHold = false end)
+    mkBtn("Desligar", 42, function()
+        S.fly = false
+        S.carFly = false
+        flyCleanup()
+        syncMobileFly()
+    end, nil)
+    mobFlyGui = sg
+end
+
+track(RunService.Heartbeat:Connect(function()
+    if alive then pcall(syncMobileFly) end
+end))
 
 local flyWarn = 0
 track(RunService.Heartbeat:Connect(function(dt)
@@ -3201,6 +3326,7 @@ env.__PL_CLEANUP = function()
     pcall(menu.destroy)
     pcall(function() fovGui:Destroy() end)
     pcall(function() if NOTIFY.gui then NOTIFY.gui:Destroy() end end)
+    pcall(function() if mobFlyGui then mobFlyGui:Destroy() end end)
     env.__PL_CLEANUP = nil
 end
 
