@@ -53,7 +53,7 @@ local S = {
     autoReloadDelay = 0,   -- ms to wait after the magazine is empty before the automatic reload (0 = at once)
     -- movement
     speed = false, speedVal = 30, jump = false, jumpVal = 80, infjump = false, noclip = false,
-    fly = false, flySpeed = 60, carFly = false, carSpeed = 80,
+    fly = false, flySpeed = 60, carFly = false, carSpeed = 80, carBoost = false, carBoostSpeed = 120, carNoclip = false, carNoclipSpeed = 80, carEsp = false, carEspDist = 1500, carAutoRefresh = true,
     -- hit sounds
     hitSound = false, hitSoundName = "Bubble", hitVolume = 5,
     -- misc
@@ -1849,7 +1849,6 @@ local function teleportTo(name, pos)
                     if h2.SeatPart then pcall(function() h2.Sit = false end) end
                     r2.CFrame = CFrame.new(want.pos + Vector3.new(0, 3, 0))
                     r2.AssemblyLinearVelocity = Vector3.zero
-                    notify("Teleported: " .. want.name)
                 end
             end)
         end
@@ -1858,7 +1857,6 @@ local function teleportTo(name, pos)
     if hum.SeatPart then pcall(function() hum.Sit = false end) end
     root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
     root.AssemblyLinearVelocity = Vector3.zero
-    notify("Teleported: " .. name)
 end
 
 local TP_SECTIONS = {}
@@ -1873,12 +1871,256 @@ end
 TP_SECTIONS[#TP_SECTIONS + 1] = { name = "Saved Position", items = {
     { "button", "Save Position", function()
         local _, _, root = myParts()
-        if root then savedPos = root.Position notify("Position saved") else notify("No character") end
+        if root then savedPos = root.Position else notify("No character") end
     end },
     { "button", "Go to Saved Position", function()
         if savedPos then teleportTo("saved position", savedPos - Vector3.new(0, 3, 0)) else notify("Nothing saved yet") end
     end },
 } }
+
+-- ------------------------------------------------------------
+-- Car tab: teleport the car, nearest car, flip, stop. NOT verified in the game: the server may correct a car that is moved
+-- too far at once (same anti-teleport risk as the player teleport).
+-- ------------------------------------------------------------
+local function carSeat()
+    local _, hum = myParts()
+    return hum and hum.SeatPart, hum
+end
+
+local function carModel(seat)
+    local m = seat and seat:FindFirstAncestorOfClass("Model")
+    while m and m.Parent and m.Parent:IsA("Model") do m = m.Parent end   -- the whole car, not a sub-model
+    return m
+end
+
+local function stopAssembly(seat)
+    local rp = seat.AssemblyRootPart or seat
+    rp.AssemblyLinearVelocity = Vector3.zero
+    rp.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function flipCar()
+    local seat = carSeat()
+    if not seat then notify("Sit in a car first") return end
+    local model = carModel(seat)
+    if not model then return end
+    local cf = model:GetPivot()
+    local _, ry = cf:ToOrientation()
+    pcall(function() model:PivotTo(CFrame.new(cf.Position + Vector3.new(0, 4, 0)) * CFrame.Angles(0, ry, 0)) end)
+    stopAssembly(seat)
+end
+
+local function stopCar()
+    local seat = carSeat()
+    if not seat then notify("Sit in a car first") return end
+    stopAssembly(seat)
+end
+
+-- ------------------------------------------------------------
+-- Car list / Car ESP / Bring car. Every VehicleSeat in the map is a car (Workspace.CarContainer when it exists). Car ESP is
+-- a soft chams on the car. "Bring" moves the whole car in front of
+-- you (and sits you in it). NOT verified in the game: a car you are not sitting in may not replicate its new position to the
+-- server; that is why you are seated in it right after the bring (the driver owns the physics).
+-- ------------------------------------------------------------
+local CARS = { list = {}, at = 0, sel = nil, marks = {} }
+
+local function scanCars(force)
+    local now = os.clock()
+    if not force and now - CARS.at < 0.5 then return CARS.list end
+    CARS.at = now
+    local out = {}
+    local _, _, root = myParts()
+    local scope = workspace:FindFirstChild("CarContainer") or workspace
+    for _, d in ipairs(scope:GetDescendants()) do
+        if d:IsA("VehicleSeat") then
+            local model = carModel(d)
+            local occChar = d.Occupant and d.Occupant.Parent
+            local plr = occChar and Players:GetPlayerFromCharacter(occChar)
+            out[#out + 1] = { seat = d, model = model, name = model and model.Name or d.Name,
+                occ = plr, taken = d.Occupant ~= nil,
+                dist = root and (d.Position - root.Position).Magnitude or 0 }
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    CARS.list = out
+    return out
+end
+
+local function carLabel(e)
+    return e.name .. " - " .. math.floor(e.dist) .. "m" .. (e.taken and (" (" .. (e.occ and e.occ.Name or "occupied") .. ")") or " (free)")
+end
+
+local function selectedEntry()
+    for _, e in ipairs(scanCars(true)) do
+        if e.seat == CARS.sel then return e end
+    end
+    return nil
+end
+
+-- Sits the character in the DRIVER seat. The root part is put exactly where a sitting character's root is (on top of the seat,
+-- hip height above it), with the collision of the character off so the hood / roof cannot push it away, and the seat is asked to
+-- take the humanoid (Seat:Sit + a touch on the seat) every 0.1 s until the game confirms it (Humanoid.SeatPart == seat).
+local function sitIn(seat, hum)
+    local char = hum.Parent
+    task.spawn(function()
+        local turnedOff = {}
+        local t0 = os.clock()
+        while alive and os.clock() - t0 < 1.5 and seat.Parent and hum.Parent == char and hum.Health > 0 do
+            if hum.SeatPart == seat then break end
+            local root = char:FindFirstChild("HumanoidRootPart")
+            if not root then break end
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    p.CanCollide = false
+                    turnedOff[#turnedOff + 1] = p
+                end
+            end
+            root.CFrame = seat.CFrame * CFrame.new(0, seat.Size.Y / 2 + hum.HipHeight + root.Size.Y / 2, 0)
+            root.AssemblyLinearVelocity = Vector3.zero
+            pcall(function() seat:Sit(hum) end)
+            if typeof(firetouchinterest) == "function" then
+                pcall(firetouchinterest, root, seat, 0)
+                pcall(firetouchinterest, root, seat, 1)
+            end
+            task.wait(0.1)
+        end
+        if not (S.noclip or S.carNoclip) then
+            for _, p in ipairs(turnedOff) do
+                if p.Parent then p.CanCollide = true end
+            end
+        end
+        if hum.SeatPart ~= seat and hum.Parent == char and hum.Health > 0 then notify("Could not sit in that car") end
+    end)
+end
+
+local function gotoSelectedCar()
+    local _, hum, root = myParts()
+    if not (hum and root) or hum.Health <= 0 then notify("You are dead") return end
+    local e = selectedEntry()
+    if not e then notify("Select a car first (Select Next Car)") return end
+    if hum.SeatPart then notify("Leave your car first") return end
+    if HOP.shielded() and e.dist > HOP.NEAR then notify("Spawn shield up: wait for it to drop") return end
+    if e.taken then
+        root.CFrame = e.seat.CFrame * CFrame.new(0, 6, 0)   -- occupied: only go next to it
+        root.AssemblyLinearVelocity = Vector3.zero
+    else
+        sitIn(e.seat, hum)   -- free: put in the driver seat
+    end
+end
+
+local function clearCarMarks()
+    for seat, m in pairs(CARS.marks) do
+        pcall(function() m.hl:Destroy() end)
+        CARS.marks[seat] = nil
+    end
+end
+
+-- Car ESP = a soft chams (Highlight) on the car, no text. Low fill, thin faint outline, so it is visible through walls without
+-- being flashy.
+task.spawn(function()
+    while alive do
+        if S.carEsp then
+            pcall(function()
+                local seen = {}
+                for _, e in ipairs(scanCars(true)) do
+                    if e.dist <= S.carEspDist and e.model then
+                        seen[e.seat] = true
+                        local m = CARS.marks[e.seat]
+                        if not (m and m.hl.Parent and m.hl.Adornee == e.model) then
+                            if m then pcall(function() m.hl:Destroy() end) end
+                            local hl = Instance.new("Highlight")
+                            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            hl.FillColor = Color3.fromRGB(170, 200, 255)
+                            hl.OutlineColor = Color3.fromRGB(210, 225, 255)
+                            hl.FillTransparency = 0.88
+                            hl.OutlineTransparency = 0.55
+                            hl.Adornee = e.model
+                            hl.Parent = workspace.CurrentCamera or workspace
+                            CARS.marks[e.seat] = { hl = hl }
+                        end
+                    end
+                end
+                for seat, m in pairs(CARS.marks) do
+                    if not seen[seat] then
+                        pcall(function() m.hl:Destroy() end)
+                        CARS.marks[seat] = nil
+                    end
+                end
+            end)
+        elseif next(CARS.marks) then
+            clearCarMarks()
+        end
+        task.wait(0.3)
+    end
+end)
+
+-- Car dropdown (Slate Dropdown:SetOptions). The list is rebuilt only when it really changed and never while the dropdown is
+-- open (SetOptions closes it). The selected car stays selected when the labels change (distance / free / occupied).
+CARS.byLabel, CARS.sig, CARS.dd = {}, "", nil
+local function dropLabel(e, rank)   -- rank 1 = the nearest car, the list goes from the nearest to the farthest
+    return rank .. ". " .. e.name .. " - " .. (math.floor(e.dist / 5 + 0.5) * 5) .. "m" .. (e.taken and " (taken)" or " (free)")
+end
+
+local function refreshCarList(force)
+    local dd = CARS.dd
+    if not dd then return end
+    if dd.handle and not dd.handle.closed then return end   -- the player is choosing: do not touch it
+    local list = scanCars(true)
+    local labels, byLabel, selLabel = {}, {}, nil
+    for rank, e in ipairs(list) do
+        local l = dropLabel(e, rank)
+        if not byLabel[l] then
+            labels[#labels + 1] = l
+            byLabel[l] = e.seat
+            if e.seat == CARS.sel then selLabel = l end
+        end
+    end
+    local sig = table.concat(labels, "|")
+    if not force and sig == CARS.sig then return end
+    CARS.sig, CARS.byLabel = sig, byLabel
+    pcall(function() dd:SetOptions(labels) end)
+    if selLabel then
+        pcall(function() dd:Set(selLabel, true) end)
+    else
+        CARS.sel = nil
+    end
+end
+
+task.spawn(function()
+    while alive do
+        if S.carAutoRefresh then pcall(refreshCarList, false) end
+        task.wait(1.5)
+    end
+end)
+
+local CAR_SECTIONS = {
+    { name = "Fly Car", items = {
+        { "toggle", "Fly Car (sit in a car)", "carFly" },
+        { "slider", "Car Speed", "carSpeed", 10, 400, 10 },
+    } },
+    { name = "Car Boost", items = {
+        { "toggle", "Car Boost (faster on the ground)", "carBoost" },
+        { "slider", "Boost Max Speed", "carBoostSpeed", 40, 300, 10 },
+    } },
+    { name = "Noclip Car", items = {
+        { "toggle", "Noclip Car (sit in a car, pass walls)", "carNoclip" },
+        { "slider", "Noclip Car Speed", "carNoclipSpeed", 10, 300, 10 },
+    } },
+    { name = "Spawned Cars", items = {
+        { "cardrop", "Select Car" },
+        { "toggle", "Auto Refresh List", "carAutoRefresh" },
+        { "button", "Refresh List", function() refreshCarList(true) end },
+        { "button", "Go to Selected Car", function() gotoSelectedCar() end },
+    } },
+    { name = "Car ESP", items = {
+        { "toggle", "Car Chams", "carEsp", function(v) if not v then clearCarMarks() end end },
+        { "slider", "Car ESP Distance", "carEspDist", 100, 5000, 100 },
+    } },
+    { name = "Car Utilities", items = {
+        { "button", "Flip Car Upright", function() flipCar() end },
+        { "button", "Stop Car", function() stopCar() end },
+    } },
+}
 
 local UI = {
     { tab = "Aimbot", icon = "crosshair", sections = {
@@ -1967,15 +2209,12 @@ local UI = {
             { "toggle", "Fly", "fly" },
             { "slider", "Fly Speed", "flySpeed", 10, 300, 10 },
         } },
-        { name = "Fly Car", items = {
-            { "toggle", "Fly Car (sit in a car)", "carFly" },
-            { "slider", "Car Speed", "carSpeed", 10, 400, 10 },
-        } },
         { name = "Other", items = {
             { "toggle", "Infinite Jump", "infjump" },
-            { "toggle", "Noclip", "noclip" },
+            { "toggle", "Noclip (walk through walls)", "noclip" },
         } },
     } },
+    { tab = "Car", icon = "car", sections = CAR_SECTIONS },
     { tab = "Prison", icon = "lock", sections = {
         { name = "Get Gun", items = {
             { "drop", "Gun", "gunPick", GUN_MENU },
@@ -2075,6 +2314,11 @@ local function buildSlate()
                                     S[key] = v
                                     if cb then pcall(cb, v) end
                                 end })
+                            elseif kind == "cardrop" then
+                                CARS.dd = section:Dropdown({ Name = it[2], Options = {}, Callback = function(v)
+                                    CARS.sel = CARS.byLabel[v]
+                                end })
+                                task.defer(function() pcall(refreshCarList, true) end)
                             elseif kind == "button" then
                                 local cb = it[3]
                                 section:Button({ Name = it[2], Callback = function() pcall(cb) end })
@@ -2498,7 +2742,6 @@ local function infAmmoStep()
     if not known then
         if not INF.blind then
             INF.blind = true
-            notify("Infinite Ammo: cannot read the ammo of " .. tool.Name .. " (use Copy Ammo Report)")
         end
         return
     end
@@ -2519,7 +2762,6 @@ local function infAmmoStep()
         INF.good, INF.last = INF.last, nil
         if INF.announced ~= INF.good then
             INF.announced = INF.good
-            notify("Infinite Ammo: reload works via " .. INF.good)
         end
     end
 
@@ -2594,7 +2836,6 @@ local WD = { tool = nil, reloadSince = nil, shootSince = nil, lastAmmo = nil, am
 local function unstick(tool)
     GS.pause = os.clock() + 4
     pcall(applyMods)
-    notify("Gun was stuck: mods paused, equipping " .. tool.Name .. " again")
     local _, hum = myParts()
     if hum then
         pcall(function() hum:UnequipTools() end)
@@ -2717,12 +2958,9 @@ task.spawn(function()
                 pcall(syncTables, tool)
                 if not rec.reported and rec.tries >= 2 then
                     rec.reported = true
-                    notify("Gun mods active on " .. tool.Name .. " (" .. found .. " state table(s))")
                 end
             elseif not rec.reported and rec.tries >= 8 then
                 rec.reported = true
-                notify("Gun mods: state table of " .. tool.Name .. " not found" ..
-                    (typeof(getgc) == "function" and " (the game may have changed)" or " (executor has no getgc)"))
             end
         end
         task.wait(S.infAmmo and 0.05 or 0.15)   -- Infinite Ammo has to notice an empty magazine at once
@@ -2763,36 +3001,140 @@ track(RunService.Heartbeat:Connect(function()
 end))
 
 -- ------------------------------------------------------------
--- Noclip. The part list is cached (refreshed 4x per second) and the collision is switched off on Stepped (right before the
--- physics step), on Heartbeat and on RenderStepped, so a game script that turns CanCollide back on cannot win.
+-- Noclip (rebuilt). Every part of the target (your character, or the car you sit in) gets CanCollide = false, so walls, doors and
+-- fences do not stop it. The part list follows DescendantAdded (tools, accessories, new car parts are caught at once) and the
+-- collision is switched off on Stepped (right before the physics step), Heartbeat and RenderStepped, so a game script that turns
+-- CanCollide back on cannot win. The ORIGINAL CanCollide of every part is remembered and put back when the noclip ends.
+-- A Humanoid keeps standing on the floor with CanCollide off (its floor check is a ray), so you walk through walls, not floors.
+-- NOT verified in the game: if the server checks your position it can still pull you back.
 -- ------------------------------------------------------------
-local NC = { parts = {}, at = 0, char = nil, was = false }
-local function ncApply()
-    local char = lp.Character
-    if not char then return end
-    if S.noclip then
-        NC.was = true
-        if NC.char ~= char or os.clock() - NC.at > 0.25 then
-            local list = {}
-            for _, p in ipairs(char:GetDescendants()) do
-                if p:IsA("BasePart") then list[#list + 1] = p end
-            end
-            NC.parts, NC.char, NC.at = list, char, os.clock()
+local NC = { orig = setmetatable({}, { __mode = "k" }) }
+local function ghostNew() return { target = nil, list = {}, con = nil } end
+NC.char, NC.car = ghostNew(), ghostNew()
+
+local function ghostCollect(root)
+    local list = {}
+    if root:IsA("BasePart") then list[1] = root end
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("BasePart") then list[#list + 1] = d end
+    end
+    return list
+end
+
+local function ghostRestore(g)
+    if g.con then pcall(function() g.con:Disconnect() end) g.con = nil end
+    for _, part in ipairs(g.list) do
+        local o = NC.orig[part]
+        if o ~= nil and part.Parent then pcall(function() part.CanCollide = o end) end
+        NC.orig[part] = nil
+    end
+    g.list, g.target = {}, nil
+end
+
+local function ghostSet(g, target)
+    if g.target == target then return end
+    ghostRestore(g)
+    if not target then return end
+    g.target = target
+    g.list = ghostCollect(target)
+    g.con = target.DescendantAdded:Connect(function(d)
+        if d:IsA("BasePart") then
+            g.list[#g.list + 1] = d
+            if NC.orig[d] == nil then NC.orig[d] = d.CanCollide end
+            d.CanCollide = false
         end
-        for _, p in ipairs(NC.parts) do
-            if p.Parent and p.CanCollide then p.CanCollide = false end
-        end
-    elseif NC.was then
-        NC.was = false
-        for _, n in ipairs({ "HumanoidRootPart", "Head", "Torso", "UpperTorso", "LowerTorso" }) do
-            local p = char:FindFirstChild(n)
-            if p and p:IsA("BasePart") then p.CanCollide = true end
+    end)
+end
+
+local function ghostApply(g)
+    for _, part in ipairs(g.list) do
+        if part.Parent then
+            if NC.orig[part] == nil then NC.orig[part] = part.CanCollide end
+            if part.CanCollide then part.CanCollide = false end
         end
     end
 end
-track(RunService.Stepped:Connect(ncApply))
-track(RunService.Heartbeat:Connect(ncApply))
-track(RunService.RenderStepped:Connect(ncApply))
+
+-- Player noclip = the exact method of Infinite Yield's "noclip" command (the one that is known to work in most games): on every
+-- Stepped, every BasePart of the character that still has CanCollide on is turned off; when it ends, they are turned back on.
+NC.iy = {}
+local function ncApply()
+    local char = lp.Character
+    local _, hum = myParts()
+    local seat = hum and hum.SeatPart
+    local carOn = S.carNoclip and seat ~= nil
+    if char and (S.noclip or carOn) then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                part.CanCollide = false
+                NC.iy[part] = true
+            end
+        end
+    elseif next(NC.iy) then
+        for part in pairs(NC.iy) do
+            if part.Parent then part.CanCollide = true end
+            NC.iy[part] = nil
+        end
+    end
+    ghostSet(NC.car, carOn and carModel(seat) or nil)
+    ghostApply(NC.car)
+end
+do   -- own scope: the main chunk is close to Luau's limit of 200 local variables
+-- errors of the noclip step are shown (at most one every 5 s) instead of being swallowed
+local ncWarn = 0
+local function ncSafe()
+    local ok, err = pcall(ncApply)
+    if not ok and os.clock() - ncWarn > 5 then
+        ncWarn = os.clock()
+        warn("[Prison Life Hub] Noclip: " .. tostring(err))
+    end
+end
+track(RunService.Stepped:Connect(ncSafe))
+track(RunService.Heartbeat:Connect(ncSafe))
+track(RunService.RenderStepped:Connect(ncSafe))
+pcall(function() track(RunService.PreSimulation:Connect(ncSafe)) end)
+
+-- Second layer: PHASE THROUGH. If the game still blocks the character (it wants to move but is not moving), the wall in front is
+-- found with a ray, the far side of that wall is found with a ray from behind it, and the character is put just past it.
+-- It works even when the game keeps turning CanCollide back on. It only acts when the character is really stuck, so with the
+-- collision off you simply walk through and never see it.
+local NCW = { stuck = 0, cool = 0 }
+local ncwParams = RaycastParams.new()
+ncwParams.FilterType = Enum.RaycastFilterType.Exclude
+local ncwFar = RaycastParams.new()
+ncwFar.FilterType = Enum.RaycastFilterType.Include
+local NCW_MAX = 16   -- thickest wall that can be crossed (studs)
+
+track(RunService.Heartbeat:Connect(function(dt)
+    if not S.noclip then NCW.stuck = 0 return end
+    local char, hum, root = myParts()
+    if not (char and hum and root) or hum.Health <= 0 or hum.SeatPart then NCW.stuck = 0 return end
+    local md = hum.MoveDirection
+    if md.Magnitude < 0.5 then NCW.stuck = 0 return end
+    local v = root.AssemblyLinearVelocity
+    local flat = Vector3.new(v.X, 0, v.Z).Magnitude
+    if flat < math.max(hum.WalkSpeed, 8) * 0.3 then NCW.stuck = NCW.stuck + dt else NCW.stuck = 0 end
+    if NCW.stuck < 0.12 or os.clock() < NCW.cool then return end
+    local dir = Vector3.new(md.X, 0, md.Z).Unit
+    local ignore = { char }
+    local hit
+    for _ = 1, 4 do
+        ncwParams.FilterDescendantsInstances = ignore
+        local r = workspace.Raycast(workspace, root.Position, dir * 3.5, ncwParams)
+        if not r then break end
+        if r.Instance.CanCollide then hit = r break end
+        ignore[#ignore + 1] = r.Instance   -- a part you can walk through anyway
+    end
+    if not hit then return end
+    ncwFar.FilterDescendantsInstances = { hit.Instance }
+    local far = workspace.Raycast(workspace, hit.Position + dir * NCW_MAX, -dir * NCW_MAX, ncwFar)
+    if not far then return end
+    local dest = far.Position + dir * 2.2
+    NCW.stuck, NCW.cool = 0, os.clock() + 0.25
+    root.CFrame = CFrame.new(dest.X, root.Position.Y, dest.Z) * root.CFrame.Rotation
+    root.AssemblyLinearVelocity = Vector3.zero
+end))
+end
 
 -- ------------------------------------------------------------
 -- Fly / Fly Car. The direction comes from the joystick / WASD (Humanoid.MoveDirection, so it works on mobile too) relative
@@ -2912,6 +3254,104 @@ track(RunService.Heartbeat:Connect(function(dt)
     end
 end))
 
+-- Noclip Car drive (rebuilt). Collision of the car is off (see the Noclip section), so the wheels cannot grip: the car is moved with a
+-- BodyVelocity + BodyGyro, the same way Fly Car does, but it FOLLOWS THE GROUND: a ray down keeps it at the height it had when you
+-- turned the option on, so it drives over the street (and through walls) instead of floating away. Throttle = forward / back
+-- along the seat's front, steering turns it, Space / jump = higher, Shift = lower (the new height is kept). Speed changes
+-- smoothly. NOT verified in the game.
+local NCAR = { bv = nil, bg = nil, seat = nil, yaw = 0, base = CFrame.identity, vel = Vector3.zero, hover = 4 }
+local ncarRay = RaycastParams.new()
+ncarRay.FilterType = Enum.RaycastFilterType.Exclude
+
+local function ncarKill()
+    for _, k in ipairs({ "bv", "bg" }) do
+        if NCAR[k] then pcall(function() NCAR[k]:Destroy() end) NCAR[k] = nil end
+    end
+    NCAR.seat = nil
+end
+
+local function ncarGround(rp, model)
+    ncarRay.FilterDescendantsInstances = { model, lp.Character }
+    local hit = workspace.Raycast(workspace, rp.Position + Vector3.new(0, 3, 0), Vector3.new(0, -300, 0), ncarRay)
+    return hit and hit.Position.Y or nil
+end
+
+track(RunService.Heartbeat:Connect(function(dt)
+    if not S.carNoclip or S.carFly then
+        if NCAR.bv or NCAR.bg then ncarKill() end
+        return
+    end
+    local _, hum = myParts()
+    local seat = hum and hum.SeatPart
+    if not (seat and seat:IsA("VehicleSeat")) then
+        if NCAR.bv or NCAR.bg then ncarKill() end
+        return
+    end
+    local rp = seat.AssemblyRootPart or seat
+    local model = carModel(seat)
+    if NCAR.seat ~= seat or not (NCAR.bv and NCAR.bv.Parent == rp) then
+        ncarKill()
+        local bv = Instance.new("BodyVelocity")
+        bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+        bv.Velocity = Vector3.zero
+        bv.Parent = rp
+        local bg = Instance.new("BodyGyro")
+        bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+        bg.P, bg.D = 9e4, 1e3
+        bg.CFrame = rp.CFrame
+        bg.Parent = rp
+        NCAR.bv, NCAR.bg, NCAR.seat = bv, bg, seat
+        NCAR.yaw, NCAR.base, NCAR.vel = 0, rp.CFrame.Rotation, Vector3.zero
+        local gy = ncarGround(rp, model)
+        NCAR.hover = gy and math.clamp(rp.Position.Y - gy, 1, 30) or 4   -- the height it has right now
+    end
+
+    local look = seat.CFrame.LookVector
+    local fwd = Vector3.new(look.X, 0, look.Z)
+    if fwd.Magnitude < 0.01 then return end
+    fwd = fwd.Unit
+    local sp = S.carNoclipSpeed
+    local target = fwd * (seat.ThrottleFloat * sp)
+    NCAR.vel = NCAR.vel:Lerp(target, 1 - math.exp(-6 * dt))   -- smooth speed up / slow down
+
+    -- height: follow the ground, Space / Shift change the kept height
+    local v = flyVertical()
+    if v ~= 0 then NCAR.hover = math.clamp(NCAR.hover + v * 25 * dt, 1, 60) end
+    local vy = 0
+    local gy = ncarGround(rp, model)
+    if gy then vy = math.clamp((gy + NCAR.hover - rp.Position.Y) * 6, -60, 60) end
+
+    NCAR.bv.Velocity = Vector3.new(NCAR.vel.X, vy, NCAR.vel.Z)
+    NCAR.yaw = NCAR.yaw - seat.SteerFloat * 1.8 * dt
+    NCAR.bg.CFrame = CFrame.Angles(0, NCAR.yaw, 0) * NCAR.base
+end))
+
+-- Car Boost: while you accelerate in a car on the ground, the speed grows towards the chosen maximum
+track(RunService.Heartbeat:Connect(function(dt)
+    if not S.carBoost or S.carFly or S.carNoclip then return end
+    local _, hum = myParts()
+    local seat = hum and hum.SeatPart
+    if not (seat and seat:IsA("VehicleSeat")) then return end
+    local thr = seat.ThrottleFloat
+    if thr == 0 then return end
+    local rp = seat.AssemblyRootPart or seat
+    local vel = rp.AssemblyLinearVelocity
+    local flat = Vector3.new(vel.X, 0, vel.Z)
+    local dir
+    if flat.Magnitude > 3 then
+        dir = flat.Unit   -- follows the real movement (forward or reverse)
+    else
+        local l = seat.CFrame.LookVector
+        dir = Vector3.new(l.X, 0, l.Z)
+        if dir.Magnitude < 0.01 then return end
+        dir = dir.Unit * (thr > 0 and 1 or -1)
+    end
+    local speed = math.min(flat.Magnitude + 60 * dt, S.carBoostSpeed)
+    if speed > flat.Magnitude then
+        rp.AssemblyLinearVelocity = Vector3.new(dir.X * speed, vel.Y, dir.Z * speed)
+    end
+end))
+
 -- ------------------------------------------------------------
 -- Hit sounds. A drop in an enemy's health counts as YOUR hit when you fired / clicked a moment ago, when the gun is shooting
 -- or when Auto Shoot is holding the trigger. The sound is played locally. NOT verified: other players shooting the same
@@ -2985,7 +3425,10 @@ env.__PL_CLEANUP = function()
     S.fireRate, S.rapidFire = false, false
     S.infAmmo, S.fastReload, S.noRecoil, S.forceAuto = false, false, false, false
     S.autoShoot, S.autoGun = false, false
-    S.fly, S.carFly, S.hitSound = false, false, false
+    S.fly, S.carFly, S.hitSound, S.carBoost = false, false, false, false
+    S.carEsp, S.carNoclip = false, false
+    pcall(ncarKill)
+    pcall(clearCarMarks)
     pcall(releaseInputs)
     pcall(ncApply)
     pcall(flyCleanup)
