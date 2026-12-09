@@ -534,7 +534,7 @@ env.__PL_SIL = SIL
 
 function SIL.active() return os.clock() < SIL.shotUntil or SIL.ready == true end
 function SIL.near(origin)
-    return (origin - SIL.camPos).Magnitude < 20 or (origin - SIL.rootPos).Magnitude < 20
+    return (origin - SIL.camPos).Magnitude < 150 or (origin - SIL.rootPos).Magnitude < 150
 end
 
 -- A new click/tap (after the previous window expired) counts as a new shot: the hit chance and the
@@ -680,8 +680,8 @@ local function computeSilent()
     SIL.ready = (S.silentAlways or S.autoShoot) and gunInHand and not SIL.shotgun   -- shotgun: only the window opened by the shot itself
     if gunInHand and heldTool:GetAttribute("Local_IsShooting") == true then
         local nowT = os.clock()
-        SIL.shotUntil = math.max(SIL.shotUntil, nowT + 0.3)   -- a held gun keeps the window open
-        if nowT - (SIL.rollAt or 0) > 0.3 then openWindow(true) end   -- and rolls the hit chance again for each burst of shots
+        SIL.shotUntil = math.max(SIL.shotUntil, nowT + 0.25)   -- a held gun keeps the window open
+        if not S.autoShoot and (nowT - (SIL.rollAt or 0) > 0.25) then openWindow(true) end
     end
     SIL.camPos = cam.CFrame.Position
     SIL.rootPos = root and root.Position or SIL.camPos
@@ -1215,8 +1215,28 @@ end
 
 local function pressShot(targetPart)
     local x, y = shotPos(targetPart)
-    local input = fakeInput(x, y) -- mantem Enum.UserInputType.Touch para o GunController nao cancelar por falta de clique fisico
-    if driveInput(input, false) then
+    local input = fakeInput(x, y)
+    local driven = driveInput(input, false)
+    if not driven then
+        local okV, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+        if okV and vim then
+            SIL.drive = true
+            if UIS.TouchEnabled then
+                pcall(function() vim:SendTouchEvent(42, Enum.UserInputState.Begin.Value, x, y) end)
+                task.delay(0.04, function()
+                    pcall(function() vim:SendTouchEvent(42, Enum.UserInputState.End.Value, x, y) end)
+                end)
+            else
+                pcall(function() vim:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+                task.delay(0.04, function()
+                    pcall(function() vim:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+                end)
+            end
+            SIL.drive = false
+            return input
+        end
+    end
+    if driven then
         if UIS.TouchEnabled then
             task.delay(0.03, function()
                 if input then input.UserInputState = Enum.UserInputState.End end
@@ -2017,7 +2037,7 @@ local UI = {
             { "toggle", "Auto Shoot", "autoShoot", function(v) if v then installHooks() end end },
         } },
         { name = "Accuracy", items = {
-            { "slider", "Hit Chance (%)", "silentHit", 1, 100, 1 },
+            { "slider", "Hit Chance (%)", "silentHit", 0, 100, 1 },
         } },
     } },
     { tab = "Gun Mods", icon = "crosshair", sections = {
@@ -2357,65 +2377,40 @@ track(RunService.Heartbeat:Connect(function()
     AUTO.part = part
     AUTO.forceUntil = now + 0.25
     local rate = gunInterval(tool)
-    if now >= AUTO.nextRoll then
-        pcall(openWindow, true)
-        AUTO.nextRoll = now + rate
-    else
-        SIL.shotUntil = math.max(SIL.shotUntil, now + 0.4)
-    end
+    local hitChance = math.clamp(tonumber(S.silentHit) or 100, 0, 100)
+    RT.ok = math.random(1, 100) <= hitChance
+    RT.side = (math.random(2) == 1) and 1 or -1
+    RT.mag = 0.65 + math.random() * 0.35
+    RT.drop = math.random()
+    HIT.shot = now
+    SIL.shotUntil = math.max(SIL.shotUntil, now + math.max(rate * 1.5, 0.25))
+    SIL.rollAt = now
     pcall(computeSilent)
 
     local isAuto = tool:GetAttribute("AutoFire") == true or S.forceAuto or S.rapidFire
-    local thirdPerson = cam and (cam.CFrame.Position - cam.Focus.Position).Magnitude > 1.5
-    local used = false
+    local stepRate = math.max(rate, 0.05)
 
-    -- Disparo direto via ReplicatedStorage.GunRemotes.ShootEvent (capturado em 3a pessoa)
-    local gunRemotes = game:GetService("ReplicatedStorage"):FindFirstChild("GunRemotes")
-    local shootEv = gunRemotes and gunRemotes:FindFirstChild("ShootEvent")
-    if shootEv and shootEv:IsA("RemoteEvent") and part and part.Parent then
-        local muzzleOrigin = (head and head.Position) or (cam and cam.CFrame.Position) or Vector3.zero
-        local aimPos = SIL.pos or part.Position
-        local okFire = pcall(function()
-            shootEv:FireServer({
-                { muzzleOrigin, aimPos, part }
-            })
-        end)
-        if okFire then
-            used = true
-            AUTO.nextShot = now + (isAuto and math.max(rate * 0.85, 0.06) or rate)
-            HIT.shot = now
+    if UIS.TouchEnabled then
+        if AUTO.held then releaseInputs() end
+        AUTO.pulse = pressShot(part)
+        AUTO.nextShot = now + stepRate
+        if tool:GetAttribute("IsReloading") ~= true then
+            pcall(function() tool:Activate() end)
         end
-    end
-
-    if not used then
-        if UIS.TouchEnabled then
-            if AUTO.held then releaseInputs() end
-            AUTO.pulse = pressShot(part)
-            used = AUTO.pulse ~= nil
-            AUTO.nextShot = now + (isAuto and math.max(rate * 0.65, 0.06) or rate)
-            if thirdPerson and tool:GetAttribute("IsReloading") ~= true then
-                pcall(function() tool:Activate() end)
-            end
-        elseif isAuto then
-            if not AUTO.held or (tool:GetAttribute("Local_IsShooting") ~= true and now - AUTO.pressAt > math.max(rate * 1.5, 0.15)) then
-                if AUTO.held then AUTO.held.UserInputState = Enum.UserInputState.End end
-                AUTO.held = pressShot(part)
-                AUTO.pressAt = now
-            end
-            used = AUTO.held ~= nil
-            if thirdPerson and tool:GetAttribute("Local_IsShooting") ~= true and tool:GetAttribute("IsReloading") ~= true then
-                pcall(function() tool:Activate() end)
-            end
-        else
-            AUTO.pulse = pressShot(part)
-            used = AUTO.pulse ~= nil
-            AUTO.nextShot = now + rate
-            if thirdPerson and tool:GetAttribute("IsReloading") ~= true then
-                pcall(function() tool:Activate() end)
-            end
+    elseif isAuto then
+        if not AUTO.held or now - AUTO.pressAt > math.max(stepRate * 2, 0.2) then
+            if AUTO.held then AUTO.held.UserInputState = Enum.UserInputState.End end
+            AUTO.held = pressShot(part)
+            AUTO.pressAt = now
         end
-        if not used then
-            AUTO.nextShot = now + rate
+        AUTO.nextShot = now + stepRate
+        if tool:GetAttribute("IsReloading") ~= true then
+            pcall(function() tool:Activate() end)
+        end
+    else
+        AUTO.pulse = pressShot(part)
+        AUTO.nextShot = now + stepRate
+        if tool:GetAttribute("IsReloading") ~= true then
             pcall(function() tool:Activate() end)
         end
     end
