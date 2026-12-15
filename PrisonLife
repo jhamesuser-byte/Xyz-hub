@@ -2141,7 +2141,7 @@ local UI = {
         } },
         { name = "Other", items = {
             { "toggle", "Infinite Jump", "infjump" },
-            { "toggle", "Noclip (walk through walls)", "noclip" },
+            { "toggle", "Noclip (walk through walls)", "noclip", function(v) setIYNoClip(v) end },
         } },
     } },
     { tab = "Car", icon = "car", sections = CAR_SECTIONS },
@@ -2469,7 +2469,7 @@ end))
 local INF = { tool = nil, pos = 0, last = nil, good = nil, firedAt = 0, emptyAt = nil, total = 0, warned = false,
     blind = false, fn = setmetatable({}, { __mode = "k" }), announced = nil,
     lastShot = 0, prevAmmo = nil, ammoAtTry = nil, wasReloading = false, reloadStart = nil, lastReload = nil }
-local INF_ORDER = { "game", "tap0", "tap1", "tap2", "cas", "guiSignal" }
+local INF_ORDER = UIS.TouchEnabled and { "guiSignal", "guiTap", "cas", "key" } or { "cas", "key", "guiSignal" }
 
 local function guiReloadButtons()
     local out = {}
@@ -2678,16 +2678,17 @@ local function infAmmoStep()
         INF.last = nil
     end
 
-    if t and type(srv) == "number" and srv <= 0 and type(stLoc) == "number" and stLoc > 0 then
-        pcall(function() t.Local_CurrentAmmo = 0 end)
+    -- Libera qualquer input de disparo ativo antes de pedir recarga para nao travar o GunController
+    if AUTO.held or AUTO.pulse then
+        releaseInputs()
     end
 
     local picked
-    if INF.good and attemptReload(INF.good, tool, empty) then picked = INF.good end
+    if INF.good and attemptReload(INF.good, tool, false) then picked = INF.good end
     if not picked then
         for i = 1, #INF_ORDER do
             local idx = (INF.pos + i - 1) % #INF_ORDER + 1
-            if attemptReload(INF_ORDER[idx], tool, empty) then
+            if attemptReload(INF_ORDER[idx], tool, false) then
                 picked, INF.pos = INF_ORDER[idx], idx
                 break
             end
@@ -2748,7 +2749,7 @@ task.spawn(function()
             WD.reloadSince = reloading and (WD.reloadSince or now) or nil
             local shooting = tool:GetAttribute("Local_IsShooting") == true and not AUTO.held
             WD.shootSince = shooting and (WD.shootSince or now) or nil
-            local stuckReload = WD.reloadSince and now - WD.reloadSince > rt * 2 + 2.5
+            local stuckReload = WD.reloadSince and now - WD.reloadSince > rt + 1.0
             local stuckShoot = WD.shootSince and now - WD.shootSince > 5 and now - WD.ammoAt > 5
             if stuckReload or stuckShoot then pcall(unstick, tool) end
         else
@@ -2883,128 +2884,86 @@ track(RunService.Heartbeat:Connect(function()
 end))
 
 -- ------------------------------------------------------------
--- Noclip
+-- Noclip (Infinite Yield + protecao para nao afundar no chao)
 -- ------------------------------------------------------------
-local NC = { orig = setmetatable({}, { __mode = "k" }) }
-local function ghostNew() return { target = nil, list = {}, con = nil } end
-NC.char, NC.car = ghostNew(), ghostNew()
+local Clip = true
+local Noclipping = nil
+local floorRay = RaycastParams.new()
+floorRay.FilterType = Enum.RaycastFilterType.Exclude
 
-local function ghostCollect(root)
-    local list = {}
-    if root:IsA("BasePart") then list[1] = root end
-    for _, d in ipairs(root:GetDescendants()) do
-        if d:IsA("BasePart") then list[#list + 1] = d end
-    end
-    return list
-end
-
-local function ghostRestore(g)
-    if g.con then pcall(function() g.con:Disconnect() end) g.con = nil end
-    for _, part in ipairs(g.list) do
-        local o = NC.orig[part]
-        if o ~= nil and part.Parent then pcall(function() part.CanCollide = o end) end
-        NC.orig[part] = nil
-    end
-    g.list, g.target = {}, nil
-end
-
-local function ghostSet(g, target)
-    if g.target == target then return end
-    ghostRestore(g)
-    if not target then return end
-    g.target = target
-    g.list = ghostCollect(target)
-    g.con = target.DescendantAdded:Connect(function(d)
-        if d:IsA("BasePart") then
-            g.list[#g.list + 1] = d
-            if NC.orig[d] == nil then NC.orig[d] = d.CanCollide end
-            d.CanCollide = false
-        end
-    end)
-end
-
-local function ghostApply(g)
-    for _, part in ipairs(g.list) do
-        if part.Parent then
-            if NC.orig[part] == nil then NC.orig[part] = part.CanCollide end
-            if part.CanCollide then part.CanCollide = false end
-        end
-    end
-end
-
-NC.iy = {}
-local function ncApply()
+local function restoreCharacterCollide()
     local char = lp.Character
-    local _, hum = myParts()
-    local seat = hum and hum.SeatPart
-    local carOn = S.carNoclip and seat ~= nil
-    if char and (S.noclip or carOn) then
-        for _, part in ipairs(char:GetDescendants()) do
-            if part:IsA("BasePart") and part.CanCollide then
-                part.CanCollide = false
-                NC.iy[part] = true
+    if not char then return end
+    for _, name in ipairs({ "Torso", "UpperTorso", "LowerTorso", "HumanoidRootPart", "Head" }) do
+        local p = char:FindFirstChild(name)
+        if p and p:IsA("BasePart") then
+            p.CanCollide = true
+        end
+    end
+end
+
+local function setIYNoClip(state)
+    if state then
+        Clip = false
+        if Noclipping then return end
+        local function NoclipLoop()
+            local char, hum, root = myParts()
+            local seat = hum and hum.SeatPart
+            local carOn = S.carNoclip and seat ~= nil
+            if (Clip == false or carOn) and char ~= nil then
+                for _, child in pairs(char:GetDescendants()) do
+                    if child:IsA("BasePart") and child.CanCollide == true then
+                        child.CanCollide = false
+                    end
+                end
+                if carOn then
+                    local model = carModel(seat)
+                    if model then
+                        for _, child in pairs(model:GetDescendants()) do
+                            if child:IsA("BasePart") and child.CanCollide == true then
+                                child.CanCollide = false
+                            end
+                        end
+                    end
+                elseif not S.fly and not seat and hum and root and hum.Health > 0 then
+                    -- Mantem o personagem apoiado no chao para nao afundar debaixo do mapa
+                    floorRay.FilterDescendantsInstances = { char }
+                    local origin = root.Position + Vector3.new(0, 1.5, 0)
+                    local hit = workspace.Raycast(workspace, origin, Vector3.new(0, -6.5, 0), floorRay)
+                    if hit and hit.Instance and hit.Instance.CanCollide then
+                        local hip = (hum.RigType == Enum.HumanoidRigType.R6) and 3.0 or (hum.HipHeight + root.Size.Y * 0.5)
+                        local minY = hit.Position.Y + hip
+                        local vy = root.AssemblyLinearVelocity.Y
+                        if root.Position.Y < minY - 0.05 and vy <= 1 then
+                            root.CFrame = CFrame.new(root.Position.X, minY, root.Position.Z) * root.CFrame.Rotation
+                            root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
+                        end
+                    end
+                end
             end
         end
-    elseif next(NC.iy) then
-        for part in pairs(NC.iy) do
-            if part.Parent then part.CanCollide = true end
-            NC.iy[part] = nil
+        Noclipping = RunService.Stepped:Connect(NoclipLoop)
+    else
+        Clip = true
+        if Noclipping then
+            Noclipping:Disconnect()
+            Noclipping = nil
         end
-    end
-    ghostSet(NC.car, carOn and carModel(seat) or nil)
-    ghostApply(NC.car)
-end
-do
-local ncWarn = 0
-local function ncSafe()
-    local ok, err = pcall(ncApply)
-    if not ok and os.clock() - ncWarn > 5 then
-        ncWarn = os.clock()
-        warn("[Prison Life Hub] Noclip: " .. tostring(err))
+        restoreCharacterCollide()
     end
 end
-track(RunService.Stepped:Connect(ncSafe))
-track(RunService.Heartbeat:Connect(ncSafe))
-track(RunService.RenderStepped:Connect(ncSafe))
-pcall(function() track(RunService.PreSimulation:Connect(ncSafe)) end)
 
-local NCW = { stuck = 0, cool = 0 }
-local ncwParams = RaycastParams.new()
-ncwParams.FilterType = Enum.RaycastFilterType.Exclude
-local ncwFar = RaycastParams.new()
-ncwFar.FilterType = Enum.RaycastFilterType.Include
-local NCW_MAX = 16
-
-track(RunService.Heartbeat:Connect(function(dt)
-    if not S.noclip then NCW.stuck = 0 return end
-    local char, hum, root = myParts()
-    if not (char and hum and root) or hum.Health <= 0 or hum.SeatPart then NCW.stuck = 0 return end
-    local md = hum.MoveDirection
-    if md.Magnitude < 0.5 then NCW.stuck = 0 return end
-    local v = root.AssemblyLinearVelocity
-    local flat = Vector3.new(v.X, 0, v.Z).Magnitude
-    if flat < math.max(hum.WalkSpeed, 8) * 0.3 then NCW.stuck = NCW.stuck + dt else NCW.stuck = 0 end
-    if NCW.stuck < 0.12 or os.clock() < NCW.cool then return end
-    local dir = Vector3.new(md.X, 0, md.Z).Unit
-    local ignore = { char }
-    local hit
-    for _ = 1, 4 do
-        ncwParams.FilterDescendantsInstances = ignore
-        local r = workspace.Raycast(workspace, root.Position, dir * 3.5, ncwParams)
-        if not r then break end
-        if r.Instance.CanCollide then hit = r break end
-        ignore[#ignore + 1] = r.Instance
+local function syncIYNoClip()
+    local _, hum = myParts()
+    local carOn = S.carNoclip and hum ~= nil and hum.SeatPart ~= nil
+    if S.noclip or carOn then
+        setIYNoClip(true)
+    else
+        setIYNoClip(false)
     end
-    if not hit then return end
-    ncwFar.FilterDescendantsInstances = { hit.Instance }
-    local far = workspace.Raycast(workspace, hit.Position + dir * NCW_MAX, -dir * NCW_MAX, ncwFar)
-    if not far then return end
-    local dest = far.Position + dir * 2.2
-    NCW.stuck, NCW.cool = 0, os.clock() + 0.25
-    root.CFrame = CFrame.new(dest.X, root.Position.Y, dest.Z) * root.CFrame.Rotation
-    root.AssemblyLinearVelocity = Vector3.zero
-end))
 end
+
+track(RunService.Heartbeat:Connect(syncIYNoClip))
 
 -- ------------------------------------------------------------
 -- Fly / Fly Car
@@ -3357,7 +3316,7 @@ env.__PL_CLEANUP = function()
     pcall(ncarKill)
     pcall(clearCarMarks)
     pcall(releaseInputs)
-    pcall(ncApply)
+    pcall(setIYNoClip, false)
     pcall(flyCleanup)
     pcall(applyMods)
     SIL.lock = false
