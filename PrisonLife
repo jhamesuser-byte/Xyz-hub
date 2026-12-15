@@ -112,11 +112,29 @@ local SINGLE = { Head = true, Torso = true }   -- these use the first part that 
 local MISS_SPREAD = 3
 local RT = { key = "Torso", ok = true, ang = 0, mag = 1, side = 1, drop = 0 }
 -- Hit sounds: HIT.shot = when you last fired / clicked (a drop in an enemy's health right after it counts as your hit)
-local HIT = { shot = 0, last = 0 }
-local HIT_SOUNDS = { Bubble = 6534947588, Bameware = 3124331820, Bell = 6534947240, Pick = 1347140027, Pop = 198598793,
-    Rust = 1255040462, Skeet = 5633695679, Neverlose = 6534948092, Minecraft = 4018616850 }
-local HIT_MENU = { "Bubble", "Bameware", "Bell", "Pick", "Pop", "Rust", "Skeet", "Neverlose", "Minecraft" }
-if not HIT_SOUNDS[S.hitSoundName] then S.hitSoundName = "Bubble" end
+local HIT = { shot = 0, last = 0, target = nil, shotAt = 0, ammoAt = nil }
+local HIT_SOUNDS = {
+    ["Skeet (Gamesense)"] = 5633695679,
+    ["Rust Headshot"]     = 1255040462,
+    ["Cod Hitmarker"]     = 160432334,
+    ["TF2 Hitsound"]      = 1129547534,
+    ["CS:GO Headshot"]    = 4817809188,
+    ["Valorant Kill"]     = 6887181639,
+    ["Fortnite Hit"]      = 6817150445,
+    ["Roblox Oof"]        = 12222253,
+    ["Bell"]              = 6534947240,
+    ["Laser / Zap"]       = 130775431,
+    ["Glass Shatter"]     = 144884907,
+    ["Pop"]               = 198598793,
+    ["Bubble"]            = 6534947588,
+    ["Minecraft"]         = 4018616850,
+}
+local HIT_MENU = {
+    "Cod Hitmarker", "CS:GO Headshot", "Valorant Kill", "Rust Headshot",
+    "Skeet (Gamesense)", "TF2 Hitsound", "Fortnite Hit", "Bell",
+    "Laser / Zap", "Glass Shatter", "Roblox Oof", "Pop", "Bubble", "Minecraft",
+}
+if not HIT_SOUNDS[S.hitSoundName] then S.hitSoundName = "Cod Hitmarker" end
 -- Auto Shoot state: forceUntil = Silent Aim is forced on until then, part = current target, nextShot = earliest next shot
 -- (fallback methods only), held / pulse = fake inputs sent to the game's input handler, pressAt = when the hold started,
 -- nextRoll = next hit chance roll, equipAt = earliest next equip
@@ -541,7 +559,12 @@ end
 -- random body part are rolled once per shot.
 local function openWindow(force)
     local now = os.clock()
-    HIT.shot = now
+    local eq = equippedTool()
+    if eq and isRealGun(eq) then
+        HIT.shot = now
+    HIT.target = part.Parent
+        if SIL.part and SIL.part.Parent then HIT.target = SIL.part.Parent end
+    end
     if force or now > SIL.shotUntil then
         RT.ok = math.random(1, 100) <= S.silentHit
         RT.key = ALL_KEYS[math.random(#ALL_KEYS)]
@@ -569,7 +592,32 @@ track(UIS.InputBegan:Connect(function(input)
 end))
 local function watchChar(char)
     if not char then return end
-    local function watch(c) if c:IsA("Tool") then track(c.Activated:Connect(function() openWindow(true) end)) end end
+    local function watch(c)
+        if c:IsA("Tool") then
+            track(c.Activated:Connect(function()
+                if isRealGun(c) then
+                    HIT.shot = os.clock()
+                    if SIL.part and SIL.part.Parent then HIT.target = SIL.part.Parent end
+                end
+                openWindow(true)
+            end))
+            local lastA = c:GetAttribute("CurrentAmmo") or c:GetAttribute("Local_CurrentAmmo")
+            track(c.AttributeChanged:Connect(function(attr)
+                if not isRealGun(c) or c.Parent ~= lp.Character then return end
+                if attr == "CurrentAmmo" or attr == "Local_CurrentAmmo" then
+                    local cur = c:GetAttribute(attr)
+                    if type(cur) == "number" and type(lastA) == "number" and cur < lastA then
+                        HIT.shot = os.clock()
+                        if SIL.part and SIL.part.Parent then HIT.target = SIL.part.Parent end
+                    end
+                    lastA = cur
+                elseif attr == "Local_IsShooting" and c:GetAttribute("Local_IsShooting") == true then
+                    HIT.shot = os.clock()
+                    if SIL.part and SIL.part.Parent then HIT.target = SIL.part.Parent end
+                end
+            end))
+        end
+    end
     for _, c in ipairs(char:GetChildren()) do watch(c) end
     track(char.ChildAdded:Connect(watch))
 end
@@ -3245,12 +3293,18 @@ playHit = function(preview)
     snd:Play()
 end
 
-local function hitContext()
-    if os.clock() - HIT.shot < 0.7 then return true end
+local function hitContext(char)
     local tool = equippedTool()
-    if tool and tool:GetAttribute("Local_IsShooting") == true then return true end
-    if AUTO.held or AUTO.pulse then return true end
-    return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    if not (tool and isRealGun(tool)) then return false end
+    local now = os.clock()
+    local recentShot = (now - HIT.shot <= 0.35) or (tool:GetAttribute("Local_IsShooting") == true)
+    if not recentShot then return false end
+    -- Se havia um alvo travado pelo Silent Aim / Auto Shoot nesse tiro, garante que o dano foi nele
+    local lockedChar = (AUTO.part and AUTO.part.Parent) or (SIL.lock and SIL.part and SIL.part.Parent) or HIT.target
+    if lockedChar and lockedChar ~= char then
+        return false
+    end
+    return true
 end
 
 local function watchHitChar(char)
@@ -3261,7 +3315,7 @@ local function watchHitChar(char)
         track(hum.HealthChanged:Connect(function(h)
             local drop = prev - h
             prev = h
-            if drop >= 1 and S.hitSound and hitContext() then pcall(playHit) end
+            if drop >= 1 and S.hitSound and hitContext(char) then pcall(playHit) end
         end))
     end)
 end
