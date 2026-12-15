@@ -562,7 +562,6 @@ local function openWindow(force)
     local eq = equippedTool()
     if eq and isRealGun(eq) then
         HIT.shot = now
-    HIT.target = part.Parent
         if SIL.part and SIL.part.Parent then HIT.target = SIL.part.Parent end
     end
     if force or now > SIL.shotUntil then
@@ -3297,11 +3296,9 @@ local function hitContext(char)
     local tool = equippedTool()
     if not (tool and isRealGun(tool)) then return false end
     local now = os.clock()
-    local recentShot = (now - HIT.shot <= 0.35) or (tool:GetAttribute("Local_IsShooting") == true)
+    local recentShot = (now - HIT.shot <= 0.55) or (tool:GetAttribute("Local_IsShooting") == true)
     if not recentShot then return false end
-    -- Se havia um alvo travado pelo Silent Aim / Auto Shoot nesse tiro, garante que o dano foi nele
-    local lockedChar = (AUTO.part and AUTO.part.Parent) or (SIL.lock and SIL.part and SIL.part.Parent) or HIT.target
-    if lockedChar and lockedChar ~= char then
+    if S.autoShoot and AUTO.part and AUTO.part.Parent and AUTO.part.Parent ~= char then
         return false
     end
     return true
